@@ -36,6 +36,7 @@ import { AUTH_PROVIDERS } from '@core/infrastructure/auth/auth.providers';
 import { SessionExpiryNavigatorService } from '@core/infrastructure/auth/session-expiry-navigator.service';
 import { SessionIssuer } from '@core/infrastructure/auth/session-issuer';
 import { issueDevSession, shouldDevAutoLogin } from '@core/infrastructure/auth/dev-auto-login';
+import { OrgSlugService } from '@core/infrastructure/auth/org-slug.service';
 import { CurrentUserService } from '@core/application/auth/current-user.service';
 import { ThemeService } from '@core/application/services/theme.service';
 import { OtlpExporterService } from '@core/infrastructure/telemetry/otlp-exporter.service';
@@ -58,6 +59,12 @@ export const appConfig: ApplicationConfig = {
       useClass: TraceContextInterceptor,
       multi: true,
     },
+    // Resolve the org slug from the URL before anything else so the correct
+    // per-org DB name is in sessionStorage before Dexie opens (#434).
+    provideAppInitializer(async () => {
+      const orgSlug = inject(OrgSlugService);
+      await orgSlug.resolve();
+    }),
     // Initialize OpenTelemetry OTLP exporter (before DB init so traces are captured early)
     provideAppInitializer(() => {
       inject(OtlpExporterService);

@@ -1556,3 +1556,50 @@ describe('storeFactory', () => {
     assert.ok(res.body.products.some((p) => p.id === 'fallback-prod'));
   });
 });
+
+// ── GET /api/org/:slug — public org bootstrap (#434) ─────────────────────────
+
+describe('GET /api/org/:slug', () => {
+  const orgReq = (slug) => ({
+    method: 'GET',
+    path: `/api/org/${slug}`,
+    authorization: undefined,
+    internalSecret: undefined,
+    body: undefined,
+  });
+
+  test('503 when orgs store is not configured', async () => {
+    const res = await handle(orgReq('acme'), makeDeps()); // no orgs store
+    assert.equal(res.status, 503);
+  });
+
+  test('404 when org is not found', async () => {
+    const orgs = new MemoryStore();
+    const res = await handle(orgReq('unknown'), makeDeps({ orgs }));
+    assert.equal(res.status, 404);
+  });
+
+  test('200 returns orgId, name, and plan', async () => {
+    const orgs = new MemoryStore();
+    await orgs.create({ id: 'acme', orgId: 'acme', name: 'Acme Corp', plan: 'pro' });
+    const res = await handle(orgReq('acme'), makeDeps({ orgs }));
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { orgId: 'acme', name: 'Acme Corp', plan: 'pro' });
+  });
+
+  test('plan defaults to "starter" when absent from the doc', async () => {
+    const orgs = new MemoryStore();
+    await orgs.create({ id: 'legacy', orgId: 'legacy', name: 'Legacy Org' });
+    const res = await handle(orgReq('legacy'), makeDeps({ orgs }));
+    assert.equal(res.status, 200);
+    assert.equal(res.body.plan, 'starter');
+  });
+
+  test('no auth token required', async () => {
+    // Passes no Authorization header; should still work.
+    const orgs = new MemoryStore();
+    await orgs.create({ id: 'openorg', orgId: 'openorg', name: 'Open', plan: 'starter' });
+    const res = await handle(orgReq('openorg'), makeDeps({ orgs }));
+    assert.equal(res.status, 200);
+  });
+});
