@@ -82,6 +82,7 @@ export { APPID_CONFIG, type AppIdConfig } from './appid-config';
 
 const ACCESS_TOKEN_KEY = 'capy_pos_access_token';
 const REFRESH_TOKEN_KEY = 'capy_pos_refresh_token';
+const ORG_ID_KEY = 'capy_pos_org_id';
 
 function setItem(key: string, value: string): void {
   try {
@@ -111,12 +112,14 @@ function removeItem(key: string): void {
 // Wire types (only the fields we consume)
 // ---------------------------------------------------------------------------
 
-/** What `infra/appid-token-relay` returns — App ID's own token response, passed through. */
+/** What `infra/appid-token-relay` returns — App ID's own token response, plus our `org_id` extension. */
 interface RelayTokenResponse {
   access_token?: string;
   refresh_token?: string;
   token_type?: string;
   expires_in?: number;
+  /** Added by the relay on first login (and on every login once provisioned). */
+  org_id?: string;
   error?: string;
   error_description?: string;
 }
@@ -154,6 +157,15 @@ export class AppIdAuthAdapter implements AuthGateway {
     const session = await this.buildSession(result);
     this.persist(result);
     return session;
+  }
+
+  /**
+   * The `org_id` returned by the relay on the last successful token exchange,
+   * or `null` when not available (Management API not configured, old token,
+   * or no login performed yet in this session).
+   */
+  getOrgId(): string | null {
+    return getItem(ORG_ID_KEY);
   }
 
   async getActiveSession(): Promise<AuthSessionDto | null> {
@@ -265,10 +277,15 @@ export class AppIdAuthAdapter implements AuthGateway {
   private async sessionFromToken(accessToken: string): Promise<AuthSessionDto> {
     const payload = await this.verifyAccessToken(accessToken);
 
-    // See the class doc: App ID's `tenant` claim is the service instance's own
-    // id, not a per-operator Capy-POS store id — DEFAULT_TENANT_ID until real
-    // multi-tenancy over App ID exists.
-    const tenantId = DEFAULT_TENANT_ID;
+    // Prefer the `org_id` we stored from the relay response (guaranteed fresh),
+    // then fall back to the JWT payload claim (injected by App ID's token-claims
+    // extension), then DEFAULT_TENANT_ID for sessions that predate the feature.
+    const jwtOrgId = typeof payload['org_id'] === 'string' ? (payload['org_id'] as string) : null;
+    const storedOrgId = getItem(ORG_ID_KEY);
+    const tenantId =
+      (storedOrgId && storedOrgId.length > 0 ? storedOrgId : null) ??
+      (jwtOrgId && jwtOrgId.length > 0 ? jwtOrgId : null) ??
+      DEFAULT_TENANT_ID;
     const { roles, permissions, primaryRole, level } = this.resolveRoles(this.readScopes(payload));
 
     const memberships: TenantMembershipDto[] = [
@@ -352,10 +369,12 @@ export class AppIdAuthAdapter implements AuthGateway {
   private persist(result: RelayTokenResponse): void {
     if (result.access_token) setItem(ACCESS_TOKEN_KEY, result.access_token);
     if (result.refresh_token) setItem(REFRESH_TOKEN_KEY, result.refresh_token);
+    if (result.org_id) setItem(ORG_ID_KEY, result.org_id);
   }
 
   private clear(): void {
     removeItem(ACCESS_TOKEN_KEY);
     removeItem(REFRESH_TOKEN_KEY);
+    removeItem(ORG_ID_KEY);
   }
 }

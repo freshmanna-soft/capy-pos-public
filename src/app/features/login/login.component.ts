@@ -9,6 +9,7 @@ import {
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ReactiveFormsModule, FormBuilder, Validators } from '@angular/forms';
 import { AUTH_GATEWAY } from '@core/application/auth/ports/auth-gateway.port';
+import { KioskSettingsService } from '@core/application/services/kiosk-settings.service';
 import {
   InvalidPinError,
   OperatorInactiveError,
@@ -570,6 +571,7 @@ export class LoginComponent implements OnInit {
   private readonly gateway = inject(AUTH_GATEWAY);
   private readonly quickAuth = inject(QUICK_AUTH_GATEWAY);
   private readonly currentUser = inject(CurrentUserService);
+  private readonly kioskSettings = inject(KioskSettingsService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly fb = inject(FormBuilder);
@@ -797,9 +799,7 @@ export class LoginComponent implements OnInit {
         password: string;
       };
       const session = await this.gateway.authenticate({ email, password });
-      // Populate the in-memory principal so guards & directives react immediately
-      this.currentUser.setSession(session);
-      await this.router.navigate(['/pos']);
+      await this.completeSignIn(session);
     } catch (err) {
       if (err instanceof InvalidCredentialsError) {
         this.authError.set('Invalid email or password. Please try again.');
@@ -820,6 +820,16 @@ export class LoginComponent implements OnInit {
     session: Parameters<CurrentUserService['setSession']>[0]
   ): Promise<void> {
     this.currentUser.setSession(session);
+    // Seed the OrgRecord for this tenant on first login — idempotent, so safe to
+    // call on every sign-in.  Uses session.tenantId which is now the real org_id
+    // for App ID users, DEFAULT_TENANT_ID for local-credential installs.
+    try {
+      await this.kioskSettings.seedFromOrgId(session.tenantId);
+    } catch (err) {
+      // Non-fatal: the till can still operate without a seeded OrgRecord, the
+      // operator just sees the default org name until they configure it.
+      console.warn('[login] could not seed org from sign-in:', err);
+    }
     await this.router.navigate(['/pos']);
   }
 

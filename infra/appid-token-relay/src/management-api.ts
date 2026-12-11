@@ -619,3 +619,77 @@ export function resetCachesForTest(): void {
   iamTokenCache = null;
   rolesCache = null;
 }
+
+// ---------------------------------------------------------------------------
+// Per-user org_id attribute
+//
+// App ID's `/users/{userId}/profile/attributes` stores an arbitrary JSON object
+// that travels with the user independent of the access token's lifetime.
+// We use it to hold the `org_id` Capy-POS generated on this user's first login.
+// The token-relay reads it after every successful token exchange and, when
+// absent, provisions a new org and writes the id back here so subsequent logins
+// pick it up from the token's own `org_id` custom claim (configured via
+// `PUT /management/v4/<tenant>/config/tokens → accessTokenClaims`).
+// ---------------------------------------------------------------------------
+
+/**
+ * Read the `org_id` attribute stored in the user's App ID profile, or `null`
+ * when not set yet (first login for this user).
+ */
+export async function getUserOrgId(
+  userId: string,
+  config: ManagementConfig,
+  nowSeconds: () => number = defaultNow
+): Promise<string | null> {
+  const result = await managementFetch(
+    `/users/${encodeURIComponent(userId)}/profile/attributes`,
+    config,
+    nowSeconds
+  );
+  if (result.status === 404) {
+    // Profile exists but no attributes object yet — not an error.
+    return null;
+  }
+  if (result.status !== 200) {
+    throw new ManagementApiError(`Reading user attributes returned ${result.status}.`, {
+      status: result.status,
+    });
+  }
+  const attrs = result.body as Record<string, unknown>;
+  const id = attrs['org_id'];
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+/**
+ * Write (or overwrite) the `org_id` attribute on the user's App ID profile.
+ * Merges with existing attributes — does not wipe other keys.
+ */
+export async function setUserOrgId(
+  userId: string,
+  orgId: string,
+  config: ManagementConfig,
+  nowSeconds: () => number = defaultNow
+): Promise<void> {
+  // Read first so we can merge rather than replace the whole attributes object.
+  let existing: Record<string, unknown> = {};
+  const readResult = await managementFetch(
+    `/users/${encodeURIComponent(userId)}/profile/attributes`,
+    config,
+    nowSeconds
+  );
+  if (readResult.status === 200) {
+    existing = (readResult.body as Record<string, unknown>) ?? {};
+  }
+
+  const result = await managementFetch(
+    `/users/${encodeURIComponent(userId)}/profile/attributes`,
+    config,
+    nowSeconds,
+    { method: 'PUT', body: { ...existing, org_id: orgId } }
+  );
+  if (result.status !== 200) {
+    throw new ManagementApiError(`Writing user org_id attribute returned ${result.status}.`, {
+      status: result.status,
+    });
+  }
+}

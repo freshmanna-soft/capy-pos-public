@@ -394,16 +394,13 @@ describe('authorize', () => {
 });
 
 describe('verifyAppIdAccessToken', () => {
-  it('returns the claims this API reads from a genuine App ID access token', async () => {
+  it('falls back to default-tenant when the token carries no org_id claim', async () => {
     const keyPair = generateRsaKeyPair();
     await withJwks(keyPair, 'kid-1', async () => {
       const token = mintAppId({}, { kid: 'kid-1', keyPair });
       const claims = await verifyAppIdAccessToken(token, APPID_CONFIG, NOW);
       assert.deepEqual(claims, {
         operatorId: 'op-1',
-        // App ID's own `tenant` claim is the service instance's id, not a
-        // per-store one — the fixed sentinel is expected here, not anything
-        // read off the token.
         tenantId: 'default-tenant',
         roles: ['admin'],
         permissions: [
@@ -415,6 +412,24 @@ describe('verifyAppIdAccessToken', () => {
         ],
         expiresAt: NOW + 3600,
       });
+    });
+  });
+
+  it('uses the org_id custom claim as tenantId when present', async () => {
+    const keyPair = generateRsaKeyPair();
+    await withJwks(keyPair, 'kid-org', async () => {
+      const token = mintAppId({ org_id: 'org-abc123' }, { kid: 'kid-org', keyPair });
+      const claims = await verifyAppIdAccessToken(token, APPID_CONFIG, NOW);
+      assert.equal(claims.tenantId, 'org-abc123');
+    });
+  });
+
+  it('falls back to default-tenant when org_id is an empty string', async () => {
+    const keyPair = generateRsaKeyPair();
+    await withJwks(keyPair, 'kid-org-empty', async () => {
+      const token = mintAppId({ org_id: '' }, { kid: 'kid-org-empty', keyPair });
+      const claims = await verifyAppIdAccessToken(token, APPID_CONFIG, NOW);
+      assert.equal(claims.tenantId, 'default-tenant');
     });
   });
 

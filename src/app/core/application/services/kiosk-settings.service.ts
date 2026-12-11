@@ -303,6 +303,59 @@ export class KioskSettingsService {
     }
   }
 
+  // ── First-login org seeding ───────────────────────────────────────────────
+
+  /**
+   * Called once after a successful App ID login that returned an `org_id`.
+   *
+   * If no `OrgRecord` with this id exists yet (first login on this browser),
+   * writes a default record and switches the active terminal to a default
+   * terminal scoped to the new org.  Idempotent: a second call with the same
+   * `orgId` is a no-op because the row already exists.
+   */
+  async seedFromOrgId(orgId: string): Promise<void> {
+    const existing = this._orgs().find((o) => o.orgId === orgId);
+    if (existing) return;
+
+    const org: OrgRecord = { orgId, name: '' };
+    await this.saveOrg(org);
+
+    // Ensure a default store and terminal exist under this org.
+    const storeId = `${orgId}/default-store`;
+    const terminalId = `${storeId}/default-terminal`;
+
+    const storeExists = this._stores().some((s) => s.storeId === storeId);
+    if (!storeExists) {
+      await this.saveStore({
+        orgId,
+        storeId,
+        name: '',
+        address: '',
+        phone: '',
+        fencePolygon: [],
+      });
+    }
+
+    const terminalExists = this._terminals().some((t) => t.terminalId === terminalId);
+    if (!terminalExists) {
+      await this.saveTerminal({
+        orgId,
+        storeId,
+        terminalId,
+        label: 'Default terminal',
+        mode: TerminalMode.OPERATOR,
+        mercadopagoEnabled: null,
+        paypalEnabled: null,
+        fenceEnabled: false,
+        fenceLat: null,
+        fenceLng: null,
+        fenceRadiusMeters: 200,
+      });
+    }
+
+    await this.setActiveTerminal(terminalId);
+  }
+
   // ── Org CRUD ──────────────────────────────────────────────────────────────
 
   async saveOrg(org: OrgRecord): Promise<void> {

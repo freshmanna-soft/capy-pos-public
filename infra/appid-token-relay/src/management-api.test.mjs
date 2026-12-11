@@ -16,6 +16,8 @@ import {
   revokeRoles,
   deleteUserAndProfile,
   triggerForgotPassword,
+  getUserOrgId,
+  setUserOrgId,
   ManagementApiError,
   upstreamDetail,
   resetCachesForTest,
@@ -768,6 +770,114 @@ describe('triggerForgotPassword', () => {
     await assert.rejects(
       () => triggerForgotPassword('ada@capy.test', CONFIG, nowSeconds),
       ManagementApiError
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getUserOrgId / setUserOrgId
+// ---------------------------------------------------------------------------
+
+const ATTR_URL = `https://us-south.appid.cloud.ibm.com/management/v4/tenant-1/users/user-1/profile/attributes`;
+
+describe('getUserOrgId', () => {
+  it('returns the org_id attribute when present', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: () => json(200, { org_id: 'org-abc', other: 'value' }),
+      },
+    ]);
+    const result = await getUserOrgId('user-1', CONFIG, nowSeconds);
+    assert.equal(result, 'org-abc');
+  });
+
+  it('returns null when the attributes object has no org_id key', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: () => json(200, { other: 'value' }),
+      },
+    ]);
+    assert.equal(await getUserOrgId('user-1', CONFIG, nowSeconds), null);
+  });
+
+  it('returns null when org_id is an empty string', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: () => json(200, { org_id: '' }),
+      },
+    ]);
+    assert.equal(await getUserOrgId('user-1', CONFIG, nowSeconds), null);
+  });
+
+  it('returns null on 404 — profile exists but no attributes yet', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: () => json(404, {}),
+      },
+    ]);
+    assert.equal(await getUserOrgId('user-1', CONFIG, nowSeconds), null);
+  });
+
+  it('throws ManagementApiError on a non-200/404 status', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: () => json(500, {}),
+      },
+    ]);
+    await assert.rejects(
+      () => getUserOrgId('user-1', CONFIG, nowSeconds),
+      (err) => err instanceof ManagementApiError && String(err.status) === '500'
+    );
+  });
+});
+
+describe('setUserOrgId', () => {
+  it('merges org_id into existing attributes via PUT', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: (_, init) =>
+          init?.method === 'PUT' ? json(200, {}) : json(200, { existing_key: 'keep' }),
+      },
+    ]);
+    // Should not throw
+    await setUserOrgId('user-1', 'org-new', CONFIG, nowSeconds);
+    const putCall = calls.find((c) => c.init?.method === 'PUT' && c.url === ATTR_URL);
+    assert.ok(putCall, 'PUT call was made');
+    const body = JSON.parse(putCall.init.body);
+    assert.equal(body.org_id, 'org-new');
+    assert.equal(body.existing_key, 'keep', 'existing attributes are preserved');
+  });
+
+  it('writes org_id when no attributes exist yet (GET returns 200 with no keys)', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: (_, init) => (init?.method === 'PUT' ? json(200, {}) : json(200, {})),
+      },
+    ]);
+    await setUserOrgId('user-1', 'org-fresh', CONFIG, nowSeconds);
+    const putCall = calls.find((c) => c.init?.method === 'PUT' && c.url === ATTR_URL);
+    assert.ok(putCall);
+    const body = JSON.parse(putCall.init.body);
+    assert.equal(body.org_id, 'org-fresh');
+  });
+
+  it('throws ManagementApiError when PUT returns non-200', async () => {
+    stubFetch([
+      {
+        match: (url) => url === ATTR_URL,
+        respond: (_, init) => (init?.method === 'PUT' ? json(500, {}) : json(200, {})),
+      },
+    ]);
+    await assert.rejects(
+      () => setUserOrgId('user-1', 'org-fail', CONFIG, nowSeconds),
+      (err) => err instanceof ManagementApiError && String(err.status) === '500'
     );
   });
 });
