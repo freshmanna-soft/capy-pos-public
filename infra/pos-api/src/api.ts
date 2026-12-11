@@ -53,6 +53,7 @@ import {
   getPointOrder,
   receivePointWebhook,
 } from './mp-point.ts';
+import { receiveStripeWebhook, type OrgDocument } from './stripe-webhook.ts';
 import {
   productAvailableStock,
   productHasActiveReservations,
@@ -205,6 +206,11 @@ export interface ApiRequest {
   /** `x-signature` and `x-request-id` headers — only the Mercado Pago webhook reads them. */
   readonly mpSignature?: string;
   readonly mpRequestId?: string;
+  /**
+   * `Stripe-Signature` header — only the Stripe billing webhook reads it.
+   * Format: `t=<timestamp>,v1=<hex>,...`
+   */
+  readonly stripeSignature?: string;
 }
 
 export interface ApiResponse {
@@ -257,6 +263,16 @@ export interface ApiDeps {
   readonly appBaseUrl: string;
   /** `POST /api/events` answers 404 unless this is set (EVENTS_INGEST_ENABLED, #358). */
   readonly eventsIngestEnabled?: boolean;
+  /**
+   * Org-level metadata store (plan, name) — created lazily per org in Cloudant.
+   * Optional: absent means the Stripe webhook always 503s.
+   */
+  readonly orgs?: DocumentStore<OrgDocument>;
+  /**
+   * Stripe webhook signing secret (STRIPE_WEBHOOK_SECRET env var).
+   * Empty or absent means `POST /api/webhooks/stripe` always 503s.
+   */
+  readonly stripeWebhookSecret?: string;
   /** Injected so tests can stub fetch without patching globals. */
   readonly fetch?: typeof globalThis.fetch;
   readonly nowSeconds: () => number;
@@ -359,6 +375,16 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
     return receivePointWebhook(request, deps);
   }
 
+  // Called by Stripe, not a browser: gated by the HMAC signature check inside
+  // `receiveStripeWebhook`.
+  if (route.kind === 'stripeWebhook') {
+    return receiveStripeWebhook(request, {
+      orgs: deps.orgs!,
+      stripeWebhookSecret: deps.stripeWebhookSecret ?? '',
+      nowSeconds: deps.nowSeconds,
+    });
+  }
+
   // Kiosk transaction — has its own token verification (kiosk-device or shop-session),
   // not a staff JWT, so it bypasses the staff `authorize()` boundary entirely.
   if (route.kind === 'createKioskTransaction') {
@@ -436,6 +462,7 @@ type Route =
   | { readonly kind: 'getMercadoPagoPreferenceStatus'; readonly preferenceId: string }
   | { readonly kind: 'cancelMercadoPagoPreference'; readonly externalReference: string }
   | { readonly kind: 'mercadoPagoWebhook' }
+  | { readonly kind: 'stripeWebhook' }
   | { readonly kind: 'createPointOrder'; readonly permission: Permission }
   | { readonly kind: 'getPointOrder'; readonly permission: Permission; readonly orderId: string }
   | { readonly kind: 'cancelPointOrder'; readonly permission: Permission; readonly orderId: string }
@@ -519,6 +546,10 @@ export function matchRoute(method: string, path: string): Route | null {
 
   if (segments.length === 3 && segments[1] === 'mercadopago' && segments[2] === 'webhook') {
     return upper === 'POST' ? { kind: 'mercadoPagoWebhook' } : null;
+  }
+
+  if (segments.length === 3 && segments[1] === 'webhooks' && segments[2] === 'stripe') {
+    return upper === 'POST' ? { kind: 'stripeWebhook' } : null;
   }
 
   // Card-machine charges: staff only (PROCESS_SALE). Deliberately NOT open like
