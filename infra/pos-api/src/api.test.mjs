@@ -1303,3 +1303,163 @@ describe('product documents carrying sale-event state (#357)', () => {
     assert.equal((await products.read('oats')).document.oversold, true);
   });
 });
+
+// ── Catalogue delta read: GET /api/products?since=&limit= ───────────────────────
+
+describe('GET /api/products — delta mode', () => {
+  const product = (id, extra = {}) => ({
+    id,
+    name: `Product ${id}`,
+    price: 2,
+    category: 'feed',
+    stock: 5,
+    description: '',
+    createdAt: '2026-10-05T12:00:00.000Z',
+    updatedAt: '2026-10-05T12:00:00.000Z',
+    ...extra,
+  });
+  const get = (query) => ({
+    method: 'GET',
+    path: '/api/products',
+    query,
+    authorization: `Bearer ${staffToken(['inventory:view'])}`,
+    internalSecret: undefined,
+  });
+
+  test('without `since` the full list is returned exactly as before', async () => {
+    const deps = makeDeps({ products: new MemoryStore([product('a'), product('b')]) });
+
+    const res = await handle(get(undefined), deps);
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.count, 2);
+    assert.equal(res.body.products.length, 2);
+    assert.equal('cursor' in res.body, false, 'the legacy shape must not grow new fields');
+    assert.equal('more' in res.body, false);
+  });
+
+  test('from "0" it returns the catalogue with a cursor', async () => {
+    const deps = makeDeps({ products: new MemoryStore([product('a'), product('b')]) });
+
+    const res = await handle(get('since=0'), deps);
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.products.map((p) => p.id).sort(), ['a', 'b']);
+    assert.equal(typeof res.body.cursor, 'string');
+    assert.equal(res.body.more, false);
+    assert.equal(res.body.count, 2);
+  });
+
+  test('an unchanged catalogue costs an empty page when the cursor is handed back', async () => {
+    const deps = makeDeps({ products: new MemoryStore([product('a')]) });
+    const first = await handle(get('since=0'), deps);
+
+    const again = await handle(get(`since=${first.body.cursor}`), deps);
+
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body.products, []);
+    assert.equal(again.body.count, 0);
+    assert.equal(again.body.cursor, first.body.cursor, 'nothing new: the cursor must not move');
+  });
+
+  test('returns only what changed after the cursor', async () => {
+    const products = new MemoryStore([product('a'), product('b')]);
+    const deps = makeDeps({ products });
+    const first = await handle(get('since=0'), deps);
+    const revision = await products.read('b');
+    await products.write({ ...revision.document, price: 9 }, revision.rev);
+
+    const res = await handle(get(`since=${first.body.cursor}`), deps);
+
+    assert.deepEqual(
+      res.body.products.map((p) => [p.id, p.price]),
+      [['b', 9]]
+    );
+  });
+
+  test('pages by limit and says when more remain', async () => {
+    const deps = makeDeps({
+      products: new MemoryStore([product('a'), product('b'), product('c')]),
+    });
+
+    const one = await handle(get('since=0&limit=2'), deps);
+    assert.equal(one.body.products.length, 2);
+    assert.equal(one.body.more, true);
+
+    const two = await handle(get(`since=${one.body.cursor}&limit=2`), deps);
+    assert.equal(two.body.products.length, 1);
+    assert.equal(two.body.more, false);
+  });
+
+  test('never exposes server-owned markers', async () => {
+    const deps = makeDeps({
+      products: new MemoryStore([
+        product('a', {
+          eventMarkers: { 'evt-1': { quantity: 1, appliedAt: '2026-10-05T12:00:00.000Z' } },
+          checkoutMarkers: { 'chk-1': { quantity: 1 } },
+        }),
+      ]),
+    });
+
+    const [a] = (await handle(get('since=0'), deps)).body.products;
+
+    assert.equal('eventMarkers' in a, false);
+    assert.equal('checkoutMarkers' in a, false);
+  });
+
+  test('still requires inventory:view', async () => {
+    const deps = makeDeps();
+
+    const res = await handle(
+      { ...get('since=0'), authorization: `Bearer ${staffToken(['sale:process'])}` },
+      deps
+    );
+
+    assert.equal(res.status, 403);
+  });
+
+  for (const [label, query] of [
+    ['a cursor with illegal characters', 'since=not%20a%20cursor!'],
+    ['an empty cursor', 'since='],
+    ['an over-long cursor', `since=${'a'.repeat(1025)}`],
+    ['a zero limit', 'since=0&limit=0'],
+    ['a negative limit', 'since=0&limit=-5'],
+    ['a fractional limit', 'since=0&limit=1.5'],
+    ['a non-numeric limit', 'since=0&limit=abc'],
+    ['a limit above the cap', 'since=0&limit=1001'],
+    ['a repeated cursor', 'since=0&since=1'],
+  ]) {
+    test(`rejects ${label} with a generic 400`, async () => {
+      const res = await handle(get(query), makeDeps({ products: new MemoryStore([product('a')]) }));
+
+      assert.equal(res.status, 400);
+      assert.deepEqual(res.body, { error: 'Invalid request' });
+    });
+  }
+
+  test('a limit with no cursor is a 400, not a silent full read', async () => {
+    const res = await handle(get('limit=10'), makeDeps());
+
+    assert.equal(res.status, 400);
+  });
+
+  test('a store failure propagates, so the server answers with its generic 502', async () => {
+    // `server.ts` catches what `handle` throws and replies "The API is unavailable."
+    // without the message. Nothing here may swallow it into a 200 with an empty page,
+    // which a till would read as "the catalogue is unchanged".
+    const products = new MemoryStore();
+    products.changes = async () => {
+      throw new Error('connect ECONNREFUSED 10.0.0.1:5984');
+    };
+
+    await assert.rejects(handle(get('since=0'), makeDeps({ products })), /ECONNREFUSED/);
+  });
+
+  test('a cursor the store refuses is a generic 400', async () => {
+    // Letters pass the shape check; the store is what knows it never issued this one.
+    const res = await handle(get('since=abc_def-123'), makeDeps());
+
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { error: 'Invalid request' });
+  });
+});

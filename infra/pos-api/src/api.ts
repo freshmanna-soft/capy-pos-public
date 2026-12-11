@@ -38,10 +38,21 @@ import {
   signToken,
   type AppIdVerificationConfig,
 } from './session-auth.ts';
-import type { DocumentStore, StoredDocument } from '../../shared/src/document-store.ts';
+import {
+  CURSOR_PATTERN,
+  InvalidCursorError,
+  type DocumentStore,
+  type StoredDocument,
+} from '../../shared/src/document-store.ts';
 import type { CheckoutInventoryMarkers } from './checkout-inventory.ts';
 import type { SaleEventMarkers } from './sale-events.ts';
 import { ingestEvents } from './events-ingest.ts';
+import {
+  cancelPointOrder,
+  createPointOrder,
+  getPointOrder,
+  receivePointWebhook,
+} from './mp-point.ts';
 import {
   productAvailableStock,
   productHasActiveReservations,
@@ -189,6 +200,11 @@ export interface ApiRequest {
    * shared bucket and the 21st shopper of the hour got a 429.
    */
   readonly clientKey?: string;
+  /** Raw query string (no `?`). Only the Mercado Pago webhook reads it (`data.id`). */
+  readonly query?: string;
+  /** `x-signature` and `x-request-id` headers — only the Mercado Pago webhook reads them. */
+  readonly mpSignature?: string;
+  readonly mpRequestId?: string;
 }
 
 export interface ApiResponse {
@@ -220,6 +236,19 @@ export interface ApiDeps {
    * Defaults to 'MXN' when unset and the site cannot be inferred from the token.
    */
   readonly mpCurrencyId: string;
+  /**
+   * Mercado Pago Point devices this deployment may charge (MP_POINT_TERMINAL_IDS,
+   * comma-separated). Empty or absent means the Point routes always 503 — the
+   * browser's idea of which device a lane owns is never trusted on its own.
+   */
+  readonly mpPointTerminalIds?: readonly string[];
+  /**
+   * Secret Mercado Pago generates for the webhook (MP_WEBHOOK_SECRET). Empty or
+   * absent means `POST /api/mercadopago/webhook` always 503s.
+   */
+  readonly mpWebhookSecret?: string;
+  /** Latest webhook-confirmed order summaries, by order id. Bounded, in memory. */
+  readonly mpPointOrderCache?: Map<string, Record<string, unknown>>;
   /**
    * Base URL of the Angular app, used for MercadoPago back_urls.
    * Set via APP_BASE_URL env var; defaults to http://localhost:4200 for local dev.
@@ -297,6 +326,12 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
     return cancelMercadoPagoPreference(route.externalReference, request, deps);
   }
 
+  // Called by Mercado Pago, not a browser: no bearer token, gated by the HMAC
+  // signature check inside `receivePointWebhook` instead.
+  if (route.kind === 'mercadoPagoWebhook') {
+    return receivePointWebhook(request, deps);
+  }
+
   // Kiosk transaction — has its own token verification (kiosk-device or shop-session),
   // not a staff JWT, so it bypasses the staff `authorize()` boundary entirely.
   if (route.kind === 'createKioskTransaction') {
@@ -330,7 +365,7 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
 
   switch (route.kind) {
     case 'listProducts':
-      return { status: 200, body: await listProducts(deps) };
+      return listProducts(request.query, deps);
     case 'createProduct':
       return createProduct(request.body, deps);
     case 'replaceProduct':
@@ -349,6 +384,12 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
       );
     case 'listTransactions':
       return { status: 200, body: await listTransactions(deps) };
+    case 'createPointOrder':
+      return createPointOrder(request.body, deps);
+    case 'getPointOrder':
+      return getPointOrder(route.orderId, deps);
+    case 'cancelPointOrder':
+      return cancelPointOrder(route.orderId, deps);
     case 'createKioskDeviceToken':
       return createKioskDeviceToken(request.body, outcome.claims.tenantId, deps);
     case 'uploadProductImage':
@@ -365,6 +406,10 @@ type Route =
   | { readonly kind: 'createMercadoPagoPreference' }
   | { readonly kind: 'getMercadoPagoPreferenceStatus'; readonly preferenceId: string }
   | { readonly kind: 'cancelMercadoPagoPreference'; readonly externalReference: string }
+  | { readonly kind: 'mercadoPagoWebhook' }
+  | { readonly kind: 'createPointOrder'; readonly permission: Permission }
+  | { readonly kind: 'getPointOrder'; readonly permission: Permission; readonly orderId: string }
+  | { readonly kind: 'cancelPointOrder'; readonly permission: Permission; readonly orderId: string }
   | { readonly kind: 'listProducts'; readonly permission: Permission }
   | { readonly kind: 'createProduct'; readonly permission: Permission }
   | { readonly kind: 'listTransactions'; readonly permission: Permission }
@@ -441,6 +486,39 @@ export function matchRoute(method: string, path: string): Route | null {
     const externalReference = safeDecode(rawId);
     if (externalReference === null || externalReference.length === 0) return null;
     return upper === 'POST' ? { kind: 'cancelMercadoPagoPreference', externalReference } : null;
+  }
+
+  if (segments.length === 3 && segments[1] === 'mercadopago' && segments[2] === 'webhook') {
+    return upper === 'POST' ? { kind: 'mercadoPagoWebhook' } : null;
+  }
+
+  // Card-machine charges: staff only (PROCESS_SALE). Deliberately NOT open like
+  // the wallet routes above — see `mp-point.ts`.
+  if (
+    segments.length >= 4 &&
+    segments.length <= 6 &&
+    segments[1] === 'mercadopago' &&
+    segments[2] === 'point' &&
+    segments[3] === 'orders'
+  ) {
+    if (segments.length === 4) {
+      return upper === 'POST'
+        ? { kind: 'createPointOrder', permission: Permission.PROCESS_SALE }
+        : null;
+    }
+    const rawOrderId = segments[4];
+    if (rawOrderId === undefined) return null;
+    const orderId = safeDecode(rawOrderId);
+    if (orderId === null || orderId.length === 0) return null;
+    if (segments.length === 5) {
+      return upper === 'GET'
+        ? { kind: 'getPointOrder', permission: Permission.PROCESS_SALE, orderId }
+        : null;
+    }
+    if (segments[5] === 'cancel' && upper === 'POST') {
+      return { kind: 'cancelPointOrder', permission: Permission.PROCESS_SALE, orderId };
+    }
+    return null;
   }
 
   if (segments.length === 2 && segments[1] === 'kiosk-device-token') {
@@ -704,11 +782,63 @@ function withoutPosApiOnlyRoles(
 const SIBLING_ROLE_FALLBACK: Readonly<Record<string, readonly string[]>> =
   withoutPosApiOnlyRoles(ROLE_PERMISSIONS);
 
-async function listProducts(
-  deps: ApiDeps
-): Promise<{ products: readonly PublicProductDocument[]; count: number }> {
-  const products = (await deps.products.list()).map(publicProduct);
-  return { products, count: products.length };
+/** Most products one delta page may carry — bounds a response the way `_changes` bounds a read. */
+const MAX_PRODUCT_PAGE = 1000;
+const DEFAULT_PRODUCT_PAGE = 500;
+
+/**
+ * `GET /api/products`.
+ *
+ * With no query it is the full list, byte-for-byte what it always was: an older till
+ * keeps working. With `since` it is a cursor read — only what changed, in pages — so a
+ * till holding a large catalogue pays for a change rather than for the whole catalogue
+ * every 30 seconds. `limit` without `since` is refused rather than quietly ignored,
+ * because a caller that sent it expects a bounded response.
+ */
+async function listProducts(rawQuery: string | undefined, deps: ApiDeps): Promise<ApiResponse> {
+  if (rawQuery === undefined || rawQuery === '') {
+    const products = (await deps.products.list()).map(publicProduct);
+    return { status: 200, body: { products, count: products.length } };
+  }
+
+  const page = parseProductPage(rawQuery);
+  if (page === null) {
+    return { status: 400, body: { error: 'Invalid request' } };
+  }
+
+  try {
+    const changes = await deps.products.changes(page.since, page.limit);
+    const products = changes.documents.map(publicProduct);
+    return {
+      status: 200,
+      body: { products, count: products.length, cursor: changes.cursor, more: changes.more },
+    };
+  } catch (error) {
+    if (error instanceof InvalidCursorError) {
+      return { status: 400, body: { error: 'Invalid request' } };
+    }
+    throw error;
+  }
+}
+
+/** Allowlist parse of `since` / `limit`; anything else — or a repeat — is `null`. */
+function parseProductPage(rawQuery: string): { since: string; limit: number } | null {
+  const params = new URLSearchParams(rawQuery);
+  const sinces = params.getAll('since');
+  const limits = params.getAll('limit');
+  if (sinces.length !== 1 || limits.length > 1) return null;
+  for (const key of params.keys()) {
+    if (key !== 'since' && key !== 'limit') return null;
+  }
+
+  const since = sinces[0] ?? '';
+  if (!CURSOR_PATTERN.test(since)) return null;
+
+  if (limits.length === 0) return { since, limit: DEFAULT_PRODUCT_PAGE };
+  const rawLimit = limits[0] ?? '';
+  if (!/^\d{1,4}$/.test(rawLimit)) return null;
+  const limit = Number(rawLimit);
+  return limit >= 1 && limit <= MAX_PRODUCT_PAGE ? { since, limit } : null;
 }
 
 /** Strips server-owned reservation markers from every product response. */

@@ -74,6 +74,16 @@ export class SyncService implements OnDestroy {
   private readonly db = inject(DexieDatabase);
   private readonly eventBus = inject(EventBusService);
   private worker: Worker | null = null;
+  /** `settings` row that holds the catalogue cursor for the API this till pulls from. */
+  private productsCursorKey: string | null = null;
+  /** Serialises page writes so a cursor is never saved ahead of an earlier page. */
+  private productWrites: Promise<void> = Promise.resolve();
+  /**
+   * Set when a page failed to store. Later pages of the same cycle are then still
+   * written (they are valid data) but not acknowledged: acknowledging one would move
+   * the cursor past the page that failed and nothing would send it again.
+   */
+  private productsWriteFailed = false;
 
   // Promises awaiting a PUSH_COMPLETED result, keyed by product id.
   private readonly pendingPushes = new Map<
@@ -128,6 +138,27 @@ export class SyncService implements OnDestroy {
   // ─── Worker Lifecycle ───────────────────────────────────────────────────
 
   /**
+   * The catalogue cursor saved for `apiBaseUrl`, to hand to `start()` as
+   * `productsCursor`. Undefined for a till that has never synced — and when the local
+   * catalogue is empty (wiped, or replaced by a backup import), because a cursor into
+   * rows that are no longer here would skip them for good.
+   */
+  async loadProductsCursor(apiBaseUrl: string): Promise<string | undefined> {
+    try {
+      const row = await this.db.settings.get(this.cursorKeyFor(apiBaseUrl));
+      if (!row?.value) return undefined;
+      return (await this.db.products.count()) > 0 ? row.value : undefined;
+    } catch (error) {
+      console.error('[SyncService] Failed to read the catalogue cursor:', error);
+      return undefined;
+    }
+  }
+
+  private cursorKeyFor(apiBaseUrl: string): string {
+    return `products.cursor:${apiBaseUrl}`;
+  }
+
+  /**
    * Start the sync worker with optional custom configuration
    */
   start(config?: Partial<SyncWorkerConfig>): void {
@@ -156,6 +187,7 @@ export class SyncService implements OnDestroy {
 
       // Send start command with merged config
       const finalConfig: SyncWorkerConfig = { ...DEFAULT_SYNC_CONFIG, ...config };
+      this.productsCursorKey = this.cursorKeyFor(finalConfig.apiBaseUrl);
       this.postCommand({ type: 'START_SYNC', config: finalConfig });
 
       console.log('[SyncService] Worker started with config:', finalConfig.apiBaseUrl);
@@ -423,6 +455,7 @@ export class SyncService implements OnDestroy {
     switch (event.type) {
       case 'SYNC_STARTED':
         this._status.set(SyncStatus.SYNCING);
+        this.productsWriteFailed = false;
         break;
 
       case 'SYNC_COMPLETED':
@@ -451,8 +484,10 @@ export class SyncService implements OnDestroy {
         break;
 
       case 'PRODUCTS_SYNCED':
-        // The write method catches and reports persistence failures internally.
-        void this.writeProductsToDexie(event.products);
+        // Failures are caught and reported inside; the chain itself never rejects.
+        this.productWrites = this.productWrites.then(() =>
+          this.applyProductsPage(event.products, event.cursor)
+        );
         break;
 
       case 'TRANSACTIONS_SYNCED':
@@ -559,16 +594,51 @@ export class SyncService implements OnDestroy {
   }
 
   /**
+   * Stores one page of the catalogue pull and, only if that succeeded, saves the
+   * page's cursor and tells the worker it may start the next pull there.
+   *
+   * A page that fails to store leaves the cursor where it was, so the next cycle asks
+   * for it again. Pages after it are still stored but not acknowledged: acknowledging
+   * one would carry the cursor past the failed page. An empty page is acknowledged
+   * too — the cursor can move with nothing to write (a pull that only saw deletions or
+   * design docs), and not saving it would repeat that read forever.
+   */
+  private async applyProductsPage(pulled: SyncedProduct[], cursor?: string): Promise<void> {
+    if (!(await this.writeProductsToDexie(pulled))) {
+      this.productsWriteFailed = true;
+      return;
+    }
+    // No cursor: an API that answers with the whole list. Nothing to resume from.
+    if (cursor === undefined || this.productsWriteFailed) return;
+
+    if (this.productsCursorKey) {
+      try {
+        await this.db.settings.put({
+          id: this.productsCursorKey,
+          key: this.productsCursorKey,
+          value: cursor,
+          updatedAt: new Date(),
+        });
+      } catch (error) {
+        // The worker still moves on for this session; after a restart the pull simply
+        // repeats from the older saved cursor, which is safe.
+        console.error('[SyncService] Failed to save the catalogue cursor:', error);
+      }
+    }
+    this.postCommand({ type: 'PRODUCTS_APPLIED', cursor });
+  }
+
+  /**
    * Write synced products from API into local Dexie database.
-   * Uses bulkPut to upsert (insert or update).
+   * Uses bulkPut to upsert (insert or update). Resolves false when the write failed.
    *
    * Note: The AWS API returns a minimal product shape:
    *   { id, name, price, category, stock }
    * We map this to the full IProductDB schema, filling defaults for missing fields.
    * Existing local records are merged (not overwritten) to preserve local-only data.
    */
-  private async writeProductsToDexie(pulled: SyncedProduct[]): Promise<void> {
-    if (!pulled.length) return;
+  private async writeProductsToDexie(pulled: SyncedProduct[]): Promise<boolean> {
+    if (!pulled.length) return true;
 
     try {
       // A product with a local edit still on its way up keeps the local copy. The
@@ -577,44 +647,45 @@ export class SyncService implements OnDestroy {
       // push the server's own stale values back to it (Epic #349 cross-phase risk).
       const awaitingPush = await this.productsAwaitingPush(pulled.map((p) => p.id));
       const products = pulled.filter((p) => !awaitingPush.has(p.id));
-      if (!products.length) return;
+      if (!products.length) return true;
 
       const now = new Date();
-      const dbRecords = await Promise.all(
-        products.map(async (p) => {
-          // Try to get existing local record to preserve local-only fields
-          const existing = await this.db.products.get(p.id);
+      // One read for the page instead of one per row; keeps local-only fields.
+      const existingRows = await this.db.products.bulkGet(products.map((p) => p.id));
+      const dbRecords = products.map((p, index) => {
+        const existing = existingRows[index];
 
-          return {
-            id: p.id,
-            name: p.name,
-            description: p.description ?? existing?.description ?? '',
-            sku: p.sku ?? existing?.sku ?? `API-${p.id}`,
-            barcode: p.barcode ?? existing?.barcode,
-            category: p.category,
-            price: p.price,
-            cost: p.cost ?? existing?.cost ?? 0,
-            // API uses "stock", SyncedProduct uses "quantity" — handle both
-            quantity: p.quantity ?? p.stock ?? existing?.quantity ?? 0,
-            minStockLevel: p.minStockLevel ?? existing?.minStockLevel ?? 10,
-            maxStockLevel: p.maxStockLevel ?? existing?.maxStockLevel,
-            unit: p.unit ?? existing?.unit ?? 'piece',
-            taxRate: p.taxRate ?? existing?.taxRate ?? 0.08,
-            isActive: p.isActive ?? existing?.isActive ?? true,
-            imageUrl: p.imageUrl ?? existing?.imageUrl,
-            createdAt: p.createdAt ? new Date(p.createdAt) : (existing?.createdAt ?? now),
-            updatedAt: p.updatedAt ? new Date(p.updatedAt) : now,
-          };
-        })
-      );
+        return {
+          id: p.id,
+          name: p.name,
+          description: p.description ?? existing?.description ?? '',
+          sku: p.sku ?? existing?.sku ?? `API-${p.id}`,
+          barcode: p.barcode ?? existing?.barcode,
+          category: p.category,
+          price: p.price,
+          cost: p.cost ?? existing?.cost ?? 0,
+          // API uses "stock", SyncedProduct uses "quantity" — handle both
+          quantity: p.quantity ?? p.stock ?? existing?.quantity ?? 0,
+          minStockLevel: p.minStockLevel ?? existing?.minStockLevel ?? 10,
+          maxStockLevel: p.maxStockLevel ?? existing?.maxStockLevel,
+          unit: p.unit ?? existing?.unit ?? 'piece',
+          taxRate: p.taxRate ?? existing?.taxRate ?? 0.08,
+          isActive: p.isActive ?? existing?.isActive ?? true,
+          imageUrl: p.imageUrl ?? existing?.imageUrl,
+          createdAt: p.createdAt ? new Date(p.createdAt) : (existing?.createdAt ?? now),
+          updatedAt: p.updatedAt ? new Date(p.updatedAt) : now,
+        };
+      });
 
       await this.db.products.bulkPut(dbRecords);
       this._productsSynced.set(products.length);
       this._productsRevision.update((n) => n + 1);
 
       console.log(`[SyncService] Wrote ${products.length} products to Dexie.`);
+      return true;
     } catch (error) {
       console.error('[SyncService] Failed to write products to Dexie:', error);
+      return false;
     }
   }
 

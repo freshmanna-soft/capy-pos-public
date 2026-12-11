@@ -21,6 +21,7 @@
  */
 import { beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { InvalidCursorError } from './document-store.ts';
 
 /** Two documents, distinguishable, with nothing in them but `StoredDocument`'s `id` plus payload. */
 const FIRST = { id: 'doc-1', label: 'Espresso', count: 5 };
@@ -161,6 +162,106 @@ export function describeDocumentStoreContract(name, createStore) {
       const fresh = await store.read('doc-1');
       assert.equal(await store.write({ ...FIRST, count: 3 }, fresh.rev), 'written');
       assert.deepEqual((await store.read('doc-1'))?.document, { ...FIRST, count: 3 });
+    });
+
+    // ─── changes(): the cursor read a till pulls the catalogue with ──────────────
+    //
+    // The cursor is opaque on purpose: Cloudant's is `5-g1AAAA…`, `MemoryStore`'s a
+    // counter. The suite only ever hands back what it was given.
+
+    describe('changes', () => {
+      it('starts at "0" and reports nothing on an empty store', async () => {
+        const page = await store.changes('0', 10);
+
+        assert.deepEqual(page.documents, []);
+        assert.equal(page.more, false);
+        assert.equal(typeof page.cursor, 'string');
+        assert.ok(page.cursor.length > 0);
+      });
+
+      it('returns every document from "0", and nothing more once the cursor is handed back', async () => {
+        await store.create(FIRST);
+        await store.create(SECOND);
+
+        const first = await store.changes('0', 10);
+        assert.deepEqual(
+          [...first.documents].sort((a, b) => a.id.localeCompare(b.id)),
+          [FIRST, SECOND]
+        );
+        assert.equal(first.more, false);
+
+        const again = await store.changes(first.cursor, 10);
+        assert.deepEqual(again.documents, [], 'an unchanged catalogue must cost an empty page');
+        assert.equal(again.more, false);
+      });
+
+      it('returns only the document written after the cursor', async () => {
+        await store.create(FIRST);
+        await store.create(SECOND);
+        const { cursor } = await store.changes('0', 10);
+
+        const revision = await store.read('doc-2');
+        await store.write({ ...SECOND, count: 1 }, revision.rev);
+
+        const page = await store.changes(cursor, 10);
+        assert.deepEqual(page.documents, [{ ...SECOND, count: 1 }]);
+      });
+
+      it('returns a document created after the cursor', async () => {
+        await store.create(FIRST);
+        const { cursor } = await store.changes('0', 10);
+
+        await store.create(SECOND);
+
+        assert.deepEqual((await store.changes(cursor, 10)).documents, [SECOND]);
+      });
+
+      it('pages by limit: no document is skipped or repeated across pages', async () => {
+        const third = { id: 'doc-3', label: 'Macchiato', count: 1 };
+        await store.create(FIRST);
+        await store.create(SECOND);
+        await store.create(third);
+
+        const one = await store.changes('0', 2);
+        assert.equal(one.documents.length, 2);
+        assert.equal(one.more, true, 'a full page with documents left must say so');
+
+        const two = await store.changes(one.cursor, 2);
+        assert.equal(two.documents.length, 1);
+        assert.equal(two.more, false);
+
+        const ids = [...one.documents, ...two.documents].map((document) => document.id).sort();
+        assert.deepEqual(ids, ['doc-1', 'doc-2', 'doc-3']);
+      });
+
+      it('does not report a removed document as a change', async () => {
+        await store.create(FIRST);
+        await store.create(SECOND);
+        const { cursor } = await store.changes('0', 10);
+
+        const revision = await store.read('doc-1');
+        await store.remove('doc-1', revision.rev);
+
+        assert.deepEqual((await store.changes(cursor, 10)).documents, []);
+        assert.deepEqual(
+          (await store.changes('0', 10)).documents,
+          [SECOND],
+          'a document that no longer exists must not come back from "0" either'
+        );
+      });
+
+      it('refuses a malformed cursor with InvalidCursorError', async () => {
+        await assert.rejects(store.changes('not a cursor!', 10), InvalidCursorError);
+      });
+
+      it('hands out copies: editing a returned document does not edit the store', async () => {
+        await store.create(FIRST);
+
+        const page = await store.changes('0', 10);
+        page.documents[0].count = 999;
+
+        assert.deepEqual((await store.read('doc-1'))?.document, FIRST);
+      });
     });
   });
 }
