@@ -385,6 +385,12 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
     });
   }
 
+  // Public bootstrap endpoint for subdomain routing — returns only the minimum
+  // needed to initialize the login screen for a given org (#434).
+  if (route.kind === 'getOrgConfig') {
+    return getOrgConfig(route.slug, deps);
+  }
+
   // Kiosk transaction — has its own token verification (kiosk-device or shop-session),
   // not a staff JWT, so it bypasses the staff `authorize()` boundary entirely.
   if (route.kind === 'createKioskTransaction') {
@@ -463,6 +469,7 @@ type Route =
   | { readonly kind: 'cancelMercadoPagoPreference'; readonly externalReference: string }
   | { readonly kind: 'mercadoPagoWebhook' }
   | { readonly kind: 'stripeWebhook' }
+  | { readonly kind: 'getOrgConfig'; readonly slug: string }
   | { readonly kind: 'createPointOrder'; readonly permission: Permission }
   | { readonly kind: 'getPointOrder'; readonly permission: Permission; readonly orderId: string }
   | { readonly kind: 'cancelPointOrder'; readonly permission: Permission; readonly orderId: string }
@@ -550,6 +557,15 @@ export function matchRoute(method: string, path: string): Route | null {
 
   if (segments.length === 3 && segments[1] === 'webhooks' && segments[2] === 'stripe') {
     return upper === 'POST' ? { kind: 'stripeWebhook' } : null;
+  }
+
+  // `GET /api/org/:slug` — public bootstrap endpoint for subdomain routing (#434).
+  if (segments.length === 3 && segments[1] === 'org') {
+    const rawSlug = segments[2];
+    if (rawSlug === undefined || rawSlug.length === 0) return null;
+    const slug = safeDecode(rawSlug);
+    if (slug === null || slug.length === 0) return null;
+    return upper === 'GET' ? { kind: 'getOrgConfig', slug } : null;
   }
 
   // Card-machine charges: staff only (PROCESS_SALE). Deliberately NOT open like
@@ -682,6 +698,41 @@ function health(deps: ApiDeps): ApiResponse {
         health: 'GET /api/health',
         internalRoles: 'GET /internal/roles (X-Internal-Secret, sibling services only)',
       },
+    },
+  };
+}
+
+/**
+ * `GET /api/org/:slug` — public, no auth.
+ *
+ * Returns just enough configuration for the Angular app to initialise its
+ * login screen for the given org slug.  Deliberately minimal — no user data,
+ * no internal identifiers beyond what the browser already needs to call App ID.
+ *
+ * The `slug` is treated as the `orgId` for now (1:1 mapping).  A later
+ * migration can add a slug→orgId lookup table in Cloudant if slugs and orgIds
+ * need to diverge.
+ *
+ * Returns 503 when the `orgs` store is not configured (single-tenant deployment
+ * that has not set `CLOUDANT_ORGS_DB`).
+ */
+async function getOrgConfig(slug: string, deps: ApiDeps): Promise<ApiResponse> {
+  if (!deps.orgs) {
+    return { status: 503, body: { error: 'Org lookup is not configured on this deployment.' } };
+  }
+
+  const doc = await deps.orgs.read(slug);
+  if (doc === null) {
+    return { status: 404, body: { error: `Org '${slug}' not found.` } };
+  }
+
+  // Return only public bootstrap data — never internal fields.
+  return {
+    status: 200,
+    body: {
+      orgId: doc.document.orgId,
+      name: doc.document.name,
+      plan: doc.document.plan ?? 'starter',
     },
   };
 }
