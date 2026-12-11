@@ -1463,3 +1463,96 @@ describe('GET /api/products — delta mode', () => {
     assert.deepEqual(res.body, { error: 'Invalid request' });
   });
 });
+
+// ── storeFactory — per-org Cloudant isolation (#431) ─────────────────────────
+
+describe('storeFactory', () => {
+  /**
+   * A request that uses a staff JWT carrying 'tenant-acme'.
+   * When a storeFactory is wired into deps, the route handler should read/write
+   * from the per-org stores returned by the factory, not the global ones.
+   */
+  test('GET /api/products routes reads to the per-org store, not the global store', async () => {
+    const globalProducts = new MemoryStore();
+    const orgProducts = new MemoryStore();
+
+    // Seed global store — should NOT appear in the response.
+    await globalProducts.create({
+      id: 'global-prod',
+      name: 'Global',
+      price: 1,
+      category: 'misc',
+      stock: 10,
+      description: '',
+      createdAt: '2024-01-01T00:00:00Z',
+      updatedAt: '2024-01-01T00:00:00Z',
+    });
+
+    // Seed org-scoped store — should appear.
+    await orgProducts.create({
+      id: 'org-prod',
+      name: 'OrgProduct',
+      price: 5,
+      category: 'misc',
+      stock: 3,
+      description: '',
+      createdAt: '2024-01-01T00:00:00Z',
+      updatedAt: '2024-01-01T00:00:00Z',
+    });
+
+    const deps = makeDeps({
+      products: globalProducts,
+      storeFactory: (tenantId) => ({
+        products: tenantId === 'tenant-acme' ? orgProducts : new MemoryStore(),
+        transactions: new MemoryStore(),
+      }),
+    });
+
+    const token = staffToken(['inventory:view'], 'tenant-acme');
+    const res = await handle(
+      {
+        method: 'GET',
+        path: '/api/products',
+        authorization: `Bearer ${token}`,
+        internalSecret: undefined,
+        body: undefined,
+      },
+      deps
+    );
+
+    assert.equal(res.status, 200);
+    const ids = res.body.products.map((p) => p.id);
+    assert.ok(ids.includes('org-prod'), 'org-scoped product must be present');
+    assert.ok(!ids.includes('global-prod'), 'global product must NOT be present');
+  });
+
+  test('falls back to global stores when storeFactory is absent', async () => {
+    const globalProducts = new MemoryStore();
+    await globalProducts.create({
+      id: 'fallback-prod',
+      name: 'Fallback',
+      price: 1,
+      category: 'misc',
+      stock: 5,
+      description: '',
+      createdAt: '2024-01-01T00:00:00Z',
+      updatedAt: '2024-01-01T00:00:00Z',
+    });
+
+    const deps = makeDeps({ products: globalProducts }); // no storeFactory
+    const token = staffToken(['inventory:view'], 'some-tenant');
+    const res = await handle(
+      {
+        method: 'GET',
+        path: '/api/products',
+        authorization: `Bearer ${token}`,
+        internalSecret: undefined,
+        body: undefined,
+      },
+      deps
+    );
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body.products.some((p) => p.id === 'fallback-prod'));
+  });
+});

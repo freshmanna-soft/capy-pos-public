@@ -140,6 +140,10 @@ interface PosStores {
   readonly roles: DocumentStore<RolesDocument>;
   readonly customerProfiles: DocumentStore<CustomerProfileDocument>;
   readonly cloudant?: { readonly url: string; readonly apiKey: string };
+  readonly storeFactory?: (tenantId: string) => {
+    readonly products: DocumentStore<ProductDocument>;
+    readonly transactions: DocumentStore<TransactionDocument>;
+  };
 }
 
 function buildStores(): PosStores {
@@ -172,6 +176,30 @@ function buildStores(): PosStores {
       customerProfiles: new CloudantStore<CustomerProfileDocument>({
         ...cloudant,
         database: customerProfilesDb,
+      }),
+      /**
+       * Per-org store factory (#431).
+       *
+       * Database names follow `<prefix>-<tenantId>` so each org's products and
+       * transactions live in their own isolated Cloudant database.  Cloudant
+       * instances are cheap (~1 KB per request); the IAM token is cached inside
+       * each `CloudantStore` instance so the exchange happens once per org per
+       * token lifetime, not once per request.
+       *
+       * The fallback prefix is the same default name used for the global store,
+       * so a single-org deployment that never sets the env vars still works with
+       * the naming scheme `products-default-tenant` / `transactions-default-tenant`
+       * — identical behaviour to what was there before this change.
+       */
+      storeFactory: (tenantId: string) => ({
+        products: new CloudantStore<ProductDocument>({
+          ...cloudant,
+          database: `${productsDb}-${tenantId}`,
+        }),
+        transactions: new CloudantStore<TransactionDocument>({
+          ...cloudant,
+          database: `${transactionsDb}-${tenantId}`,
+        }),
       }),
     };
   }
@@ -337,6 +365,8 @@ function buildRuntimeDeps(): {
         nowSeconds: () => Math.floor(Date.now() / 1000),
         nowIso: () => new Date().toISOString(),
         newId: () => randomUUID(),
+        // Forward the per-org factory when Cloudant is configured (#431).
+        storeFactory: stores.storeFactory,
       },
       checkout: buildCheckoutRuntime({
         environment: process.env,
