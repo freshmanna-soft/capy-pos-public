@@ -26,6 +26,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { randomUUID } from 'node:crypto';
 import { handle } from './api.ts';
 import type { ApiDeps, ProductDocument, RolesDocument, TransactionDocument } from './api.ts';
+import type { OrgDocument } from './stripe-webhook.ts';
 import { handleCheckoutHttp } from './checkout-http.ts';
 import { buildCheckoutRuntime, type CheckoutRuntime } from './checkout-runtime.ts';
 import { CloudantStore } from './cloudant-store.ts';
@@ -139,6 +140,7 @@ interface PosStores {
   readonly transactions: DocumentStore<TransactionDocument>;
   readonly roles: DocumentStore<RolesDocument>;
   readonly customerProfiles: DocumentStore<CustomerProfileDocument>;
+  readonly orgs?: DocumentStore<OrgDocument>;
   readonly cloudant?: { readonly url: string; readonly apiKey: string };
   readonly storeFactory?: (tenantId: string) => {
     readonly products: DocumentStore<ProductDocument>;
@@ -155,8 +157,9 @@ function buildStores(): PosStores {
     const transactionsDb = process.env['CLOUDANT_TRANSACTIONS_DB'] ?? 'transactions';
     const rolesDb = process.env['CLOUDANT_ROLES_DB'] ?? 'roles';
     const customerProfilesDb = process.env['CLOUDANT_CUSTOMER_PROFILES_DB'] ?? 'customer-profiles';
+    const orgsDb = process.env['CLOUDANT_ORGS_DB'] ?? 'orgs';
     console.log(
-      `[pos-api] store: cloudant (${productsDb}, ${transactionsDb}, ${rolesDb}, ${customerProfilesDb})`
+      `[pos-api] store: cloudant (${productsDb}, ${transactionsDb}, ${rolesDb}, ${customerProfilesDb}, ${orgsDb})`
     );
     const cloudant = { url: url.replace(/\/+$/, ''), apiKey };
     return {
@@ -176,6 +179,10 @@ function buildStores(): PosStores {
       customerProfiles: new CloudantStore<CustomerProfileDocument>({
         ...cloudant,
         database: customerProfilesDb,
+      }),
+      orgs: new CloudantStore<OrgDocument>({
+        ...cloudant,
+        database: orgsDb,
       }),
       /**
        * Per-org store factory (#431).
@@ -367,6 +374,10 @@ function buildRuntimeDeps(): {
         newId: () => randomUUID(),
         // Forward the per-org factory when Cloudant is configured (#431).
         storeFactory: stores.storeFactory,
+        // Org document store for the Stripe billing webhook (#433).
+        orgs: stores.orgs,
+        // Empty means POST /api/webhooks/stripe always 503s.
+        stripeWebhookSecret: process.env['STRIPE_WEBHOOK_SECRET'] ?? '',
       },
       checkout: buildCheckoutRuntime({
         environment: process.env,
@@ -481,6 +492,10 @@ export function createPosRequestHandler(input: {
       /^\/api\/products\/[^/]+\/image$/.test(path) &&
       reqContentType.toLowerCase().startsWith('multipart/');
 
+    // Stripe requires the raw body bytes for HMAC signature verification.
+    const isStripeWebhook =
+      (req.method ?? '').toUpperCase() === 'POST' && path === '/api/webhooks/stripe';
+
     const maxBodyBytes = isImageUpload
       ? MAX_IMAGE_BODY_BYTES
       : privateCustomerRoute
@@ -510,9 +525,9 @@ export function createPosRequestHandler(input: {
         let body: unknown;
         let rawBody: Uint8Array | undefined;
 
-        if (isImageUpload) {
-          // For multipart routes pass the raw bytes — JSON.parse would corrupt
-          // binary data and the route handler does its own framing.
+        if (isImageUpload || isStripeWebhook) {
+          // Pass raw bytes for image uploads (multipart) and the Stripe webhook
+          // (signature verification requires the exact wire bytes).
           rawBody = new Uint8Array(rawBuffer);
         } else {
           const raw = rawBuffer.toString('utf8');
@@ -590,6 +605,7 @@ export function createPosRequestHandler(input: {
               query,
               mpSignature: singleHeader(req.headers['x-signature']),
               mpRequestId: singleHeader(req.headers['x-request-id']),
+              stripeSignature: singleHeader(req.headers['stripe-signature']),
             },
             input.api
           );

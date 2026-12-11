@@ -8,10 +8,18 @@ import { environment } from '../../../../environments/environment';
 /**
  * One organisation row.  Key pattern: `org:<orgId>`.
  */
+/** Subscription plan tier for an org. */
+export type PlanTier = 'starter' | 'pro' | 'suite' | 'enterprise';
+
 export interface OrgRecord {
   orgId: string;
   /** Brand / parent company name. */
   name: string;
+  /**
+   * Active subscription plan. Defaults to `'starter'` on first-login provisioning.
+   * Updated by `POST /api/webhooks/stripe` when Stripe confirms a payment.
+   */
+  plan?: PlanTier;
 }
 
 /** A single vertex in a geofence polygon. */
@@ -107,7 +115,7 @@ const DEFAULT_STORE_ID = `${DEFAULT_ORG_ID}/default-store`;
 const DEFAULT_TERMINAL_ID = `${DEFAULT_STORE_ID}/default-terminal`;
 
 function defaultOrg(): OrgRecord {
-  return { orgId: DEFAULT_ORG_ID, name: '' };
+  return { orgId: DEFAULT_ORG_ID, name: '', plan: 'starter' };
 }
 function defaultStore(orgId = DEFAULT_ORG_ID): StoreRecord {
   return {
