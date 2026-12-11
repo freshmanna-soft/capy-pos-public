@@ -16,6 +16,38 @@
 
 const IAM_TOKEN_URL = 'https://iam.cloud.ibm.com/identity/token';
 
+const TYPE_ORDER = (value) =>
+  value === null
+    ? 0
+    : typeof value === 'boolean'
+      ? 1
+      : typeof value === 'number'
+        ? 2
+        : typeof value === 'string'
+          ? 3
+          : Array.isArray(value)
+            ? 4
+            : 5;
+
+/**
+ * CouchDB's key order: null < booleans < numbers < strings < arrays < objects, arrays
+ * element by element. Strings compare by code point here; Cloudant uses ICU collation,
+ * which agrees for the lower-case, accent-free keys the product view emits.
+ */
+function collate(a, b) {
+  const typeA = TYPE_ORDER(a);
+  const typeB = TYPE_ORDER(b);
+  if (typeA !== typeB) return typeA < typeB ? -1 : 1;
+  if (Array.isArray(a)) {
+    for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+      const order = collate(a[index], b[index]);
+      if (order !== 0) return order;
+    }
+    return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * @param {object} [options]
  * @param {string} [options.url] Service instance URL the store will be configured with.
@@ -100,6 +132,37 @@ export function createCloudantFake({
       });
     }
 
+    // The catalogue's delta read: GET, no selector, documents inlined. Like Cloudant it
+    // reports a document once, at its latest change, and reports deletions too.
+    if (method === 'GET' && target0 === '_changes') {
+      const sinceParam = requested.searchParams.get('since') ?? '0';
+      const start =
+        sinceParam === '0'
+          ? 0
+          : Math.max(0, changes.findIndex((row) => row.seq === sinceParam) + 1);
+      const limit = Number(requested.searchParams.get('limit') ?? 100);
+      const isLatest = (row) => changes.findLast((other) => other.id === row.id) === row;
+      const candidates = changes.slice(start).filter(isLatest);
+      const selected = candidates.slice(0, limit);
+      const withDocs = requested.searchParams.get('include_docs') === 'true';
+      return json(200, {
+        results: selected.map((row) => {
+          const entry = documents.get(row.id);
+          return {
+            id: row.id,
+            seq: row.seq,
+            changes: [{ rev: entry?.rev ?? '0-deleted' }],
+            ...(row.deleted ? { deleted: true } : {}),
+            ...(withDocs && entry !== undefined
+              ? { doc: { ...JSON.parse(entry.body), _id: row.id, _rev: entry.rev } }
+              : {}),
+          };
+        }),
+        last_seq: selected.length > 0 ? selected.at(-1).seq : sinceParam,
+        pending: candidates.length - selected.length,
+      });
+    }
+
     if (method === 'POST' && target0 === '_changes') {
       const selector = JSON.parse(String(init.body ?? '{}')).selector ?? {};
       const wantedKind = selector.kind?.$eq;
@@ -151,6 +214,60 @@ export function createCloudantFake({
         body = page();
       }
       return json(200, body);
+    }
+
+    // A MapReduce view read. The stored map function is executed for real (that is what
+    // makes a view test worth anything), keys are ordered by `collate`, and the paging
+    // parameters behave like CouchDB's: inclusive `end_key`, `start_key_doc_id` as the
+    // tie-break, `limit`, `include_docs`.
+    const viewMatch = /^_design\/([^/]+)\/_view\/([^/]+)$/.exec(target0);
+    if (method === 'GET' && viewMatch !== null) {
+      const design = documents.get(`_design/${viewMatch[1]}`);
+      const mapSource =
+        design === undefined ? undefined : JSON.parse(design.body).views?.[viewMatch[2]]?.map;
+      if (typeof mapSource !== 'string') {
+        return json(404, { error: 'not_found', reason: 'missing_named_view' });
+      }
+      const params = requested.searchParams;
+      const parse = (name) => (params.has(name) ? JSON.parse(params.get(name)) : undefined);
+      const startKey = parse('start_key');
+      const endKey = parse('end_key');
+      const startDocId = params.get('start_key_doc_id') ?? undefined;
+      const limit = params.has('limit') ? Number(params.get('limit')) : Infinity;
+      const withDocs = params.get('include_docs') === 'true';
+      const mapDocument = new Function('emit', 'doc', `(${mapSource})(doc);`);
+      const rows = [];
+      for (const [id, stored] of documents) {
+        if (id.startsWith('_design/')) continue;
+        const doc = { ...JSON.parse(stored.body), _id: id, _rev: stored.rev };
+        try {
+          mapDocument((key, value) => rows.push({ id, key, value: value ?? null, doc }), doc);
+        } catch {
+          // CouchDB skips a document whose map function throws.
+        }
+      }
+      const inRange = rows
+        .sort((a, b) => collate(a.key, b.key) || collate(a.id, b.id))
+        .filter((row) => {
+          if (startKey !== undefined) {
+            const order = collate(row.key, startKey);
+            if (order < 0) return false;
+            if (order === 0 && startDocId !== undefined && collate(row.id, startDocId) < 0) {
+              return false;
+            }
+          }
+          return endKey === undefined || collate(row.key, endKey) <= 0;
+        });
+      return json(200, {
+        total_rows: rows.length,
+        offset: 0,
+        rows: inRange.slice(0, limit).map(({ id, key, value, doc }) => ({
+          id,
+          key,
+          value,
+          ...(withDocs ? { doc } : {}),
+        })),
+      });
     }
 
     const entry = documents.get(target0);

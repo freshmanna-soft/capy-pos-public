@@ -16,12 +16,15 @@
  * Read `infra/shared/README.md` for what the port requires of an implementation; the
  * `rev` handling below is this file honouring it.
  */
-import type {
-  CreateOutcome,
-  DocumentStore,
-  Revision,
-  StoredDocument,
-  WriteOutcome,
+import {
+  CURSOR_PATTERN,
+  InvalidCursorError,
+  type ChangesPage,
+  type CreateOutcome,
+  type DocumentStore,
+  type Revision,
+  type StoredDocument,
+  type WriteOutcome,
 } from '../../shared/src/document-store.ts';
 
 export interface CloudantConfig {
@@ -80,6 +83,48 @@ export class CloudantStore<T extends StoredDocument> implements DocumentStore<T>
         )
         .map((row) => stripMeta<T>(row.doc as Record<string, unknown>))
     );
+  }
+
+  /**
+   * `GET _changes?since=&limit=&include_docs=true`. Cloudant reports a document once,
+   * at its latest change, so the page is already deduplicated; deletions and design
+   * documents are dropped here because neither is something a till should hold.
+   * `pending` is Cloudant's own count of changes left after this page.
+   */
+  async changes(since: string, limit: number): Promise<ChangesPage<T>> {
+    if (!CURSOR_PATTERN.test(since)) {
+      throw new InvalidCursorError();
+    }
+    const query = new URLSearchParams({ since, limit: String(limit), include_docs: 'true' });
+    const response = await this.request('GET', `/_changes?${query}`);
+    if (response.status === 400) {
+      // Cloudant refuses a sequence it did not issue. That is the caller's cursor, not an outage.
+      throw new InvalidCursorError();
+    }
+    if (!response.ok) {
+      throw new Error(`Cloudant changes failed with ${response.status}.`);
+    }
+    const body = (await response.json()) as {
+      results?: readonly { id?: string; deleted?: boolean; doc?: Record<string, unknown> }[];
+      last_seq?: unknown;
+      pending?: unknown;
+    };
+    if (!Array.isArray(body.results) || typeof body.last_seq !== 'string') {
+      throw new Error('Cloudant changes response is malformed.');
+    }
+    const documents = body.results
+      .filter(
+        (row) =>
+          row.deleted !== true &&
+          row.doc !== undefined &&
+          !String(row.doc['_id'] ?? '').startsWith('_design/')
+      )
+      .map((row) => stripMeta<T>(row.doc as Record<string, unknown>));
+    return {
+      documents,
+      cursor: body.last_seq,
+      more: typeof body.pending === 'number' && body.pending > 0,
+    };
   }
 
   async read(id: string): Promise<Revision<T> | null> {
@@ -229,7 +274,7 @@ export class CloudantStore<T extends StoredDocument> implements DocumentStore<T>
 }
 
 /** Drop Cloudant's `_id`/`_rev` so nothing downstream depends on the store's identity. */
-function stripMeta<T>(raw: Record<string, unknown>): T {
+export function stripMeta<T>(raw: Record<string, unknown>): T {
   const { _id, _rev, ...rest } = raw;
   return { ...rest, id: typeof _id === 'string' ? _id : String(rest['id'] ?? '') } as T;
 }

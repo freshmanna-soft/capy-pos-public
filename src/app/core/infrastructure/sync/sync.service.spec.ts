@@ -63,8 +63,13 @@ class FakeWorker {
 describe('SyncService', () => {
   let service: SyncService;
   let mockDb: {
-    products: { get: ReturnType<typeof vi.fn>; bulkPut: ReturnType<typeof vi.fn> };
+    products: {
+      bulkGet: ReturnType<typeof vi.fn>;
+      bulkPut: ReturnType<typeof vi.fn>;
+      count: ReturnType<typeof vi.fn>;
+    };
     outbox: { where: ReturnType<typeof vi.fn> };
+    settings: { get: ReturnType<typeof vi.fn>; put: ReturnType<typeof vi.fn> };
   };
   /** Outbox rows the pull guard sees, whatever ids it asks about. */
   let outboxRows: Partial<IOutboxEventDB>[];
@@ -99,8 +104,14 @@ describe('SyncService', () => {
     outboxRows = [];
     mockDb = {
       products: {
-        get: vi.fn().mockResolvedValue(undefined),
+        // One slot per requested id, undefined where there is no local row.
+        bulkGet: vi.fn(async (ids: string[]) => ids.map(() => undefined)),
         bulkPut: vi.fn().mockResolvedValue(undefined),
+        count: vi.fn().mockResolvedValue(1),
+      },
+      settings: {
+        get: vi.fn().mockResolvedValue(undefined),
+        put: vi.fn().mockResolvedValue(undefined),
       },
       outbox: {
         where: vi.fn(() => ({
@@ -740,7 +751,6 @@ describe('SyncService', () => {
     });
 
     it('fills defaults for a minimal product with no existing record', async () => {
-      mockDb.products.get.mockResolvedValue(undefined);
       emitProducts([{ id: 'a', name: 'Minimal', category: 'c', price: 1, stock: 7 }]);
       await vi.waitFor(() => expect(mockDb.products.bulkPut).toHaveBeenCalled());
 
@@ -756,7 +766,6 @@ describe('SyncService', () => {
     });
 
     it('bumps productsRevision on every write, even of the same count', async () => {
-      mockDb.products.get.mockResolvedValue(undefined);
       const worker = emitProducts([{ id: 'a', name: 'One', category: 'c', price: 1 }]);
       await vi.waitFor(() => expect(service.productsRevision()).toBe(1));
 
@@ -768,16 +777,29 @@ describe('SyncService', () => {
       expect(service.productsSynced()).toBe(1);
     });
 
+    it('reads the page’s existing rows with one bulkGet, not one get per row', async () => {
+      emitProducts([
+        { id: 'a', name: 'A', category: 'c', price: 1 },
+        { id: 'b', name: 'B', category: 'c', price: 1 },
+      ]);
+      await vi.waitFor(() => expect(mockDb.products.bulkPut).toHaveBeenCalled());
+
+      expect(mockDb.products.bulkGet).toHaveBeenCalledTimes(1);
+      expect(mockDb.products.bulkGet).toHaveBeenCalledWith(['a', 'b']);
+    });
+
     it('merges over an existing local record and honors provided fields', async () => {
-      mockDb.products.get.mockResolvedValue({
-        id: 'b',
-        description: 'local-desc',
-        sku: 'LOCAL-SKU',
-        cost: 3,
-        quantity: 99,
-        unit: 'box',
-        isActive: false,
-      });
+      mockDb.products.bulkGet.mockResolvedValue([
+        {
+          id: 'b',
+          description: 'local-desc',
+          sku: 'LOCAL-SKU',
+          cost: 3,
+          quantity: 99,
+          unit: 'box',
+          isActive: false,
+        },
+      ]);
       emitProducts([
         {
           id: 'b',
@@ -896,6 +918,132 @@ describe('SyncService', () => {
       emitProducts([{ id: 'c', name: 'X', category: 'c', price: 1 }]);
       await vi.waitFor(() => expect(console.error).toHaveBeenCalled());
       expect(service.productsSynced()).toBe(0);
+    });
+  });
+
+  // ─── Catalogue cursor ──────────────────────────────────────────────────────
+
+  describe('catalogue cursor', () => {
+    const API = 'https://api.test';
+    const KEY = `products.cursor:${API}`;
+    const page = (cursor?: string, ids: string[] = ['a']): SyncWorkerEvent => ({
+      type: 'PRODUCTS_SYNCED',
+      products: ids.map((id) => ({ id, name: id, category: 'c', price: 1 })),
+      cursor,
+    });
+    const applied = (worker: FakeWorker) => worker.commandsOfType('PRODUCTS_APPLIED');
+
+    function startOnApi(): FakeWorker {
+      service.start({ apiBaseUrl: API });
+      return FakeWorker.instances.at(-1) as FakeWorker;
+    }
+
+    it('restores the saved cursor for the API the till pulls from', async () => {
+      mockDb.settings.get.mockResolvedValue({ id: KEY, key: KEY, value: 'c7' });
+
+      await expect(service.loadProductsCursor(API)).resolves.toBe('c7');
+      expect(mockDb.settings.get).toHaveBeenCalledWith(KEY);
+    });
+
+    it('starts from the beginning on a till that has never synced', async () => {
+      await expect(service.loadProductsCursor(API)).resolves.toBeUndefined();
+    });
+
+    it('starts from the beginning when the local catalogue is empty, whatever was saved', async () => {
+      // A wipe or a backup import leaves the cursor behind; resuming from it would
+      // skip every product that is no longer here.
+      mockDb.settings.get.mockResolvedValue({ id: KEY, key: KEY, value: 'c7' });
+      mockDb.products.count.mockResolvedValue(0);
+
+      await expect(service.loadProductsCursor(API)).resolves.toBeUndefined();
+    });
+
+    it('starts from the beginning when the cursor cannot be read', async () => {
+      mockDb.settings.get.mockRejectedValue(new Error('locked'));
+
+      await expect(service.loadProductsCursor(API)).resolves.toBeUndefined();
+    });
+
+    it('saves the cursor and acknowledges the page once it is stored', async () => {
+      const worker = startOnApi();
+      worker.emit(page('c1'));
+
+      await vi.waitFor(() => expect(applied(worker)).toHaveLength(1));
+      expect(applied(worker)[0].cursor).toBe('c1');
+      expect(mockDb.settings.put).toHaveBeenCalledWith(
+        expect.objectContaining({ id: KEY, key: KEY, value: 'c1' })
+      );
+      // Stored first, acknowledged after.
+      expect(mockDb.products.bulkPut.mock.invocationCallOrder[0]).toBeLessThan(
+        mockDb.settings.put.mock.invocationCallOrder[0]
+      );
+    });
+
+    it('acknowledges an empty page, so a cursor that moved with nothing to write is kept', async () => {
+      const worker = startOnApi();
+      worker.emit(page('c9', []));
+
+      await vi.waitFor(() => expect(applied(worker)).toHaveLength(1));
+      expect(mockDb.products.bulkPut).not.toHaveBeenCalled();
+      expect(applied(worker)[0].cursor).toBe('c9');
+    });
+
+    it('does not move the cursor when the page failed to store', async () => {
+      mockDb.products.bulkPut.mockRejectedValue(new Error('disk full'));
+      const worker = startOnApi();
+      worker.emit(page('c1'));
+
+      await vi.waitFor(() => expect(console.error).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(applied(worker)).toHaveLength(0);
+      expect(mockDb.settings.put).not.toHaveBeenCalled();
+    });
+
+    it('does not acknowledge later pages of a cycle after one failed', async () => {
+      // Acknowledging page 2 would carry the cursor past page 1, which nothing
+      // would ever send again.
+      mockDb.products.bulkPut.mockRejectedValueOnce(new Error('disk full'));
+      const worker = startOnApi();
+      worker.emit({ type: 'SYNC_STARTED' });
+      worker.emit(page('c1', ['a']));
+      worker.emit(page('c2', ['b']));
+
+      await vi.waitFor(() => expect(mockDb.products.bulkPut).toHaveBeenCalledTimes(2));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(applied(worker)).toHaveLength(0);
+    });
+
+    it('acknowledges again on the next cycle once writes succeed', async () => {
+      mockDb.products.bulkPut.mockRejectedValueOnce(new Error('disk full'));
+      const worker = startOnApi();
+      worker.emit({ type: 'SYNC_STARTED' });
+      worker.emit(page('c1'));
+      await vi.waitFor(() => expect(console.error).toHaveBeenCalled());
+
+      worker.emit({ type: 'SYNC_STARTED' });
+      worker.emit(page('c1'));
+
+      await vi.waitFor(() => expect(applied(worker)).toHaveLength(1));
+    });
+
+    it('saves nothing for a whole-list answer from an API without cursors', async () => {
+      const worker = startOnApi();
+      worker.emit(page(undefined));
+
+      await vi.waitFor(() => expect(mockDb.products.bulkPut).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mockDb.settings.put).not.toHaveBeenCalled();
+      expect(applied(worker)).toHaveLength(0);
+    });
+
+    it('still acknowledges when the cursor row cannot be saved', async () => {
+      // The session moves on; after a restart the pull repeats from the older saved
+      // cursor, which is safe because pulls are idempotent.
+      mockDb.settings.put.mockRejectedValue(new Error('locked'));
+      const worker = startOnApi();
+      worker.emit(page('c1'));
+
+      await vi.waitFor(() => expect(applied(worker)).toHaveLength(1));
     });
   });
 });

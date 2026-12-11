@@ -61,9 +61,41 @@ export interface Revision<T> {
 export type WriteOutcome = 'written' | 'conflict';
 export type CreateOutcome = 'created' | 'conflict';
 
+/**
+ * One page of the change feed.
+ *
+ * `cursor` is opaque: hand it back to `changes` to continue. `more` is true while
+ * documents remain after this page, so a caller loops until it is false.
+ */
+export interface ChangesPage<T> {
+  /** Documents written since the cursor, each at its latest revision. Removed documents are not reported. */
+  readonly documents: readonly T[];
+  readonly cursor: string;
+  readonly more: boolean;
+}
+
+/** The cursor was not one this store ever issued (or not one it can read). Never a server fault. */
+export class InvalidCursorError extends Error {
+  constructor() {
+    super('Invalid changes cursor.');
+    this.name = 'InvalidCursorError';
+  }
+}
+
+/** What a cursor may look like on the wire: `0`, a counter, or Cloudant's base64url sequence. */
+export const CURSOR_PATTERN = /^[A-Za-z0-9_-]{1,1024}$/;
+
 export interface DocumentStore<T extends StoredDocument> {
   /** Every document. Both of `pos-api`'s collections are small and unfiltered, exactly as the AWS scans were. */
   list(): Promise<readonly T[]>;
+  /**
+   * What changed since `since` (`'0'` for everything), at most `limit` documents.
+   *
+   * This is how a till keeps a large catalogue current without re-reading it: an
+   * unchanged store answers with an empty page. A malformed cursor throws
+   * `InvalidCursorError`.
+   */
+  changes(since: string, limit: number): Promise<ChangesPage<T>>;
   read(id: string): Promise<Revision<T> | null>;
   /** Refuses to overwrite: a duplicate id is a `conflict`, which the API turns into 409. */
   create(document: T): Promise<CreateOutcome>;
@@ -87,16 +119,37 @@ export interface DocumentStore<T extends StoredDocument> {
  * for the wrong reason.
  */
 export class MemoryStore<T extends StoredDocument> implements DocumentStore<T> {
-  private readonly documents = new Map<string, { document: T; rev: number }>();
+  private readonly documents = new Map<string, { document: T; rev: number; seq: number }>();
+  private sequence = 0;
 
   constructor(seed: readonly T[] = []) {
     for (const document of seed) {
-      this.documents.set(document.id, { document: structuredClone(document) as T, rev: 1 });
+      this.documents.set(document.id, {
+        document: structuredClone(document) as T,
+        rev: 1,
+        seq: ++this.sequence,
+      });
     }
   }
 
   async list(): Promise<readonly T[]> {
     return [...this.documents.values()].map((entry) => structuredClone(entry.document) as T);
+  }
+
+  async changes(since: string, limit: number): Promise<ChangesPage<T>> {
+    if (!/^\d{1,15}$/.test(since)) {
+      throw new InvalidCursorError();
+    }
+    const after = Number(since);
+    const newer = [...this.documents.values()]
+      .filter((entry) => entry.seq > after)
+      .sort((left, right) => left.seq - right.seq);
+    const page = newer.slice(0, limit);
+    return {
+      documents: page.map((entry) => structuredClone(entry.document) as T),
+      cursor: String(page.at(-1)?.seq ?? after),
+      more: newer.length > page.length,
+    };
   }
 
   async read(id: string): Promise<Revision<T> | null> {
@@ -110,7 +163,11 @@ export class MemoryStore<T extends StoredDocument> implements DocumentStore<T> {
     if (this.documents.has(document.id)) {
       return 'conflict';
     }
-    this.documents.set(document.id, { document: structuredClone(document) as T, rev: 1 });
+    this.documents.set(document.id, {
+      document: structuredClone(document) as T,
+      rev: 1,
+      seq: ++this.sequence,
+    });
     return 'created';
   }
 
@@ -122,6 +179,7 @@ export class MemoryStore<T extends StoredDocument> implements DocumentStore<T> {
     this.documents.set(document.id, {
       document: structuredClone(document) as T,
       rev: entry.rev + 1,
+      seq: ++this.sequence,
     });
     return 'written';
   }

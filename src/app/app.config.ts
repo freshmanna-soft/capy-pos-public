@@ -178,7 +178,7 @@ export const appConfig: ApplicationConfig = {
     // Background sync worker (syncs local Dexie ↔ the pos-api sync backend).
     // Runs after session hydration above so a returning operator's token is already
     // resolved and the first pull goes out authorized.
-    provideAppInitializer(() => {
+    provideAppInitializer(async () => {
       const syncService = inject(SyncService);
       // Injecting this registers the effect that pushes the session token to the
       // worker on every sign-in, sign-out and re-issue (#224).
@@ -189,8 +189,11 @@ export const appConfig: ApplicationConfig = {
       // initial value too: start() may perform its first pull before navigation
       // emits an event.
       const kioskMode = inject(SyncKioskModeService);
+      const apiBaseUrl = environment.apiUrl.replace('/api', '');
       syncService.start({
-        apiBaseUrl: environment.apiUrl.replace('/api', ''),
+        apiBaseUrl,
+        // Where the last applied catalogue page ended, so the first pull is a delta.
+        productsCursor: await syncService.loadProductsCursor(apiBaseUrl),
         // Every backend route except the health probe requires the operator's session
         // JWT (#224) — `infra/pos-api/src/session-auth.ts` verifies it. Blank until
         // someone signs in, and the worker defers its pulls while it is.

@@ -254,6 +254,11 @@ let isSyncing = false;
  * follow-up cycle runs as soon as it finishes instead of waiting for the interval.
  */
 let resyncRequested = false;
+/**
+ * Where the next catalogue pull starts. Restored by the main thread at boot and moved
+ * only by `PRODUCTS_APPLIED`; '0' means "everything".
+ */
+let productsCursor = '0';
 let totalSyncs = 0;
 let totalFailures = 0;
 let lastSyncTime: string | undefined;
@@ -442,15 +447,57 @@ function fetchAuthorized(
 
 // ─── Sync Operations ────────────────────────────────────────────────────────
 
-async function syncProducts(): Promise<SyncedProduct[]> {
-  const url = `${config.apiBaseUrl}${config.endpoints.products}`;
+/** Page size for the catalogue cursor read; the API caps it at 1000. */
+const PRODUCTS_PAGE_LIMIT = 500;
+
+interface ProductsPage {
+  products: SyncedProduct[];
+  /** Absent when the API predates the cursor read and answered with the whole list. */
+  cursor?: string;
+  more: boolean;
+}
+
+async function pullProductsPage(since: string): Promise<ProductsPage> {
+  const query = `since=${encodeURIComponent(since)}&limit=${PRODUCTS_PAGE_LIMIT}`;
+  const url = `${config.apiBaseUrl}${config.endpoints.products}?${query}`;
   const response = await fetchAuthorized(url);
   const data = await response.json();
 
   // API may return { products: [...] } or just [...]
   const products: SyncedProduct[] = Array.isArray(data) ? data : data.products || data.Items || [];
+  const cursor = !Array.isArray(data) && typeof data.cursor === 'string' ? data.cursor : undefined;
 
-  return products;
+  return { products, cursor, more: cursor !== undefined && data.more === true };
+}
+
+/**
+ * Pulls what changed in the catalogue since the confirmed cursor, page by page, and
+ * hands every page to the main thread (which owns Dexie). Returns how many products
+ * were delivered.
+ *
+ * The cursor this cycle reads from only moves forward locally, so a later page that
+ * fails resumes after the pages already delivered. The cursor the *next* cycle starts
+ * from moves only on `PRODUCTS_APPLIED`, after the main thread has stored the page —
+ * a write that failed is therefore asked for again rather than lost.
+ */
+async function syncProducts(): Promise<number> {
+  let since = productsCursor;
+  let delivered = 0;
+
+  for (;;) {
+    const from = since;
+    const page = await circuitBreaker.execute(() =>
+      retry.execute('sync-products', () => pullProductsPage(from))
+    );
+
+    postEvent({ type: 'PRODUCTS_SYNCED', products: page.products, cursor: page.cursor });
+    delivered += page.products.length;
+
+    if (!page.more || page.cursor === undefined || page.cursor === since) {
+      return delivered;
+    }
+    since = page.cursor;
+  }
 }
 
 async function syncTransactions(): Promise<number> {
@@ -498,13 +545,8 @@ async function performSync(): Promise<void> {
   postEvent({ type: 'SYNC_STARTED' });
 
   try {
-    // Use circuit breaker + retry together
-    const products = await circuitBreaker.execute(() =>
-      retry.execute('sync-products', () => syncProducts())
-    );
-
-    // Notify main thread with synced products (main thread writes to Dexie)
-    postEvent({ type: 'PRODUCTS_SYNCED', products });
+    // Each page goes to the main thread as it arrives (it writes to Dexie).
+    const productsSynced = await syncProducts();
 
     // Anonymous shop and kiosk sessions may read products, but they must not read
     // transaction history. Their capability token intentionally lacks
@@ -532,7 +574,7 @@ async function performSync(): Promise<void> {
     postEvent({
       type: 'SYNC_COMPLETED',
       data: {
-        productssynced: products.length,
+        productssynced: productsSynced,
         transactionsSynced: transactionCount,
         duration,
         timestamp: lastSyncTime,
@@ -541,7 +583,7 @@ async function performSync(): Promise<void> {
     });
 
     console.log(
-      `[Worker:Sync] Completed in ${duration}ms. Products: ${products.length}, Transactions: ${transactionCount}`
+      `[Worker:Sync] Completed in ${duration}ms. Products: ${productsSynced}, Transactions: ${transactionCount}`
     );
   } catch (error) {
     totalFailures++;
@@ -968,6 +1010,7 @@ async function pushDeletes(productIds: string[]): Promise<void> {
 
 function startSync(cfg: SyncWorkerConfig): void {
   config = cfg;
+  productsCursor = cfg.productsCursor ?? '0';
 
   // Initialize circuit breaker and retry for worker context
   circuitBreaker = new WorkerCircuitBreaker('api-sync', config.circuitBreaker);
@@ -1032,6 +1075,10 @@ addEventListener('message', (event: MessageEvent<SyncWorkerCommand>) => {
 
     case 'FORCE_SYNC':
       void performSync();
+      break;
+
+    case 'PRODUCTS_APPLIED':
+      productsCursor = command.cursor;
       break;
 
     case 'GET_STATUS':

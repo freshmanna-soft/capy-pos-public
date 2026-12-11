@@ -46,7 +46,12 @@ export type SyncWorkerCommand =
   | { type: 'PUSH_UPDATE_PRODUCTS'; products: PushProductPayload[] }
   | { type: 'PUSH_UPSERT_PRODUCTS'; products: PushProductPayload[] }
   | { type: 'PUSH_DELETE_PRODUCTS'; productIds: string[] }
-  | { type: 'PUSH_EVENTS'; requestId: string; events: PushEventPayload[] };
+  | { type: 'PUSH_EVENTS'; requestId: string; events: PushEventPayload[] }
+  /**
+   * The main thread has stored every product up to `cursor`, so the next catalogue
+   * pull may start there. The worker holds no storage and never advances on its own.
+   */
+  | { type: 'PRODUCTS_APPLIED'; cursor: string };
 
 /**
  * Product payload for PUSH sync (local → API)
@@ -69,7 +74,11 @@ export type SyncWorkerEvent =
   | { type: 'SYNC_COMPLETED'; data: SyncResult }
   | { type: 'SYNC_FAILED'; error: string; attempt: number; maxAttempts: number }
   | { type: 'SYNC_STATUS'; status: SyncStatusReport }
-  | { type: 'PRODUCTS_SYNCED'; products: SyncedProduct[] }
+  /**
+   * One page of the catalogue pull. `cursor` is where the API says the page ends;
+   * absent when the API predates the cursor read and returned the whole list.
+   */
+  | { type: 'PRODUCTS_SYNCED'; products: SyncedProduct[]; cursor?: string }
   | { type: 'TRANSACTIONS_SYNCED'; count: number }
   | { type: 'CIRCUIT_STATE_CHANGED'; state: WorkerCircuitState; circuit: string }
   | { type: 'HEALTH_CHECK'; healthy: boolean; apiUrl: string }
@@ -119,6 +128,11 @@ export interface PushResult {
  */
 export interface SyncWorkerConfig {
   apiBaseUrl: string;
+  /**
+   * Catalogue cursor the main thread persisted from the last applied page. The worker
+   * pulls changes since it; absent means a till that has never synced ('0').
+   */
+  productsCursor?: string;
   /**
    * The operator's session JWT, presented as `Authorization: Bearer <token>` on
    * every request except the health probe (issues #206, #224).

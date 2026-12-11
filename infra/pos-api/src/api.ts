@@ -38,7 +38,12 @@ import {
   signToken,
   type AppIdVerificationConfig,
 } from './session-auth.ts';
-import type { DocumentStore, StoredDocument } from '../../shared/src/document-store.ts';
+import {
+  CURSOR_PATTERN,
+  InvalidCursorError,
+  type DocumentStore,
+  type StoredDocument,
+} from '../../shared/src/document-store.ts';
 import type { CheckoutInventoryMarkers } from './checkout-inventory.ts';
 import type { SaleEventMarkers } from './sale-events.ts';
 import { ingestEvents } from './events-ingest.ts';
@@ -360,7 +365,7 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
 
   switch (route.kind) {
     case 'listProducts':
-      return { status: 200, body: await listProducts(deps) };
+      return listProducts(request.query, deps);
     case 'createProduct':
       return createProduct(request.body, deps);
     case 'replaceProduct':
@@ -777,11 +782,63 @@ function withoutPosApiOnlyRoles(
 const SIBLING_ROLE_FALLBACK: Readonly<Record<string, readonly string[]>> =
   withoutPosApiOnlyRoles(ROLE_PERMISSIONS);
 
-async function listProducts(
-  deps: ApiDeps
-): Promise<{ products: readonly PublicProductDocument[]; count: number }> {
-  const products = (await deps.products.list()).map(publicProduct);
-  return { products, count: products.length };
+/** Most products one delta page may carry — bounds a response the way `_changes` bounds a read. */
+const MAX_PRODUCT_PAGE = 1000;
+const DEFAULT_PRODUCT_PAGE = 500;
+
+/**
+ * `GET /api/products`.
+ *
+ * With no query it is the full list, byte-for-byte what it always was: an older till
+ * keeps working. With `since` it is a cursor read — only what changed, in pages — so a
+ * till holding a large catalogue pays for a change rather than for the whole catalogue
+ * every 30 seconds. `limit` without `since` is refused rather than quietly ignored,
+ * because a caller that sent it expects a bounded response.
+ */
+async function listProducts(rawQuery: string | undefined, deps: ApiDeps): Promise<ApiResponse> {
+  if (rawQuery === undefined || rawQuery === '') {
+    const products = (await deps.products.list()).map(publicProduct);
+    return { status: 200, body: { products, count: products.length } };
+  }
+
+  const page = parseProductPage(rawQuery);
+  if (page === null) {
+    return { status: 400, body: { error: 'Invalid request' } };
+  }
+
+  try {
+    const changes = await deps.products.changes(page.since, page.limit);
+    const products = changes.documents.map(publicProduct);
+    return {
+      status: 200,
+      body: { products, count: products.length, cursor: changes.cursor, more: changes.more },
+    };
+  } catch (error) {
+    if (error instanceof InvalidCursorError) {
+      return { status: 400, body: { error: 'Invalid request' } };
+    }
+    throw error;
+  }
+}
+
+/** Allowlist parse of `since` / `limit`; anything else — or a repeat — is `null`. */
+function parseProductPage(rawQuery: string): { since: string; limit: number } | null {
+  const params = new URLSearchParams(rawQuery);
+  const sinces = params.getAll('since');
+  const limits = params.getAll('limit');
+  if (sinces.length !== 1 || limits.length > 1) return null;
+  for (const key of params.keys()) {
+    if (key !== 'since' && key !== 'limit') return null;
+  }
+
+  const since = sinces[0] ?? '';
+  if (!CURSOR_PATTERN.test(since)) return null;
+
+  if (limits.length === 0) return { since, limit: DEFAULT_PRODUCT_PAGE };
+  const rawLimit = limits[0] ?? '';
+  if (!/^\d{1,4}$/.test(rawLimit)) return null;
+  const limit = Number(rawLimit);
+  return limit >= 1 && limit <= MAX_PRODUCT_PAGE ? { since, limit } : null;
 }
 
 /** Strips server-owned reservation markers from every product response. */
