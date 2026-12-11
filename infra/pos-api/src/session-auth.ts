@@ -372,11 +372,15 @@ export async function verifyAppIdAccessToken(
 
   const { roles, permissions } = await resolveAppIdScopes(payload['scope'], config, nowSeconds);
 
+  // `org_id` is a custom claim the token-relay writes into the user's App ID
+  // profile on first login and App ID injects via its token-claims extension
+  // (`PUT /management/v4/<tenant>/config/tokens` → `accessTokenClaims`).
+  // Fall back to DEFAULT_TENANT_ID so tokens minted before the claim was
+  // provisioned keep working without an error.
+  const orgId = payload['org_id'];
   return {
     operatorId,
-    // App ID's own `tenant` claim is the service instance's id, the same for
-    // every user — not a per-store Capy-POS tenant. See this file's header.
-    tenantId: DEFAULT_TENANT_ID,
+    tenantId: typeof orgId === 'string' && orgId.length > 0 ? orgId : DEFAULT_TENANT_ID,
     roles,
     permissions,
     expiresAt,

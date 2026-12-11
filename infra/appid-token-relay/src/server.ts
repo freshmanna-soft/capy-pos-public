@@ -50,6 +50,8 @@ import {
   assignRole,
   revokeRoles,
   triggerForgotPassword,
+  getUserOrgId,
+  setUserOrgId,
   type ManagementConfig,
 } from './management-api.ts';
 import { readAllowedOrigins } from './cors.ts';
@@ -176,13 +178,97 @@ const {
 
 const managementConfig: ManagementConfig = { region, tenantId, apiKey: managementApiKey };
 
+/**
+ * Decode the `sub` claim from an App ID access token without verifying the
+ * signature — the relay is not the verifier, it is the provisioner. The
+ * token has already been issued by App ID; we just need the user id to look
+ * up and write attributes.
+ */
+function subFromAccessToken(accessToken: string): string | null {
+  try {
+    const payload = JSON.parse(
+      Buffer.from(accessToken.split('.')[1] ?? '', 'base64url').toString('utf8')
+    ) as Record<string, unknown>;
+    const sub = payload['sub'];
+    return typeof sub === 'string' && sub.length > 0 ? sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Generate a slug-safe org id from a UUID — lower-case hex without dashes,
+ * prefixed so it is never confused with a user sub or a Cloudant id.
+ */
+function newOrgId(): string {
+  return `org-${crypto.randomUUID().replace(/-/g, '')}`;
+}
+
+/**
+ * Token handler with first-login org provisioning.
+ *
+ * On every successful password or refresh grant:
+ * 1. Exchange the grant with App ID (identical to the previous `relay()` call).
+ * 2. Decode the `sub` from the returned access token.
+ * 3. Read the `org_id` attribute from the user's App ID profile.
+ * 4. If absent (first login for this user), generate a new org id and write it back.
+ * 5. Return App ID's token response augmented with `org_id` so the browser
+ *    can store it without decoding the JWT itself.
+ *
+ * Steps 3–4 require `APPID_MANAGEMENT_APIKEY`. When the key is not set the
+ * provisioning call is skipped — the token exchange still succeeds and the
+ * browser receives a token without an `org_id` in the relay response body
+ * (the JWT itself carries one only after App ID's token-claims extension is
+ * configured). This degraded mode is intentional: it keeps existing single-
+ * tenant deployments working without any env-var change.
+ */
+async function handleTokenWithOrgProvisioning(
+  request: Parameters<typeof relay>[0]
+): Promise<{ readonly status: number; readonly body: unknown }> {
+  const result = await relay(request, { region, tenantId, clientId, clientSecret });
+
+  // Only augment a successful token exchange — an OAuth error (invalid_grant, etc.)
+  // goes back to the browser untouched, same as before.
+  if (result.status !== 200) {
+    return result;
+  }
+
+  const body = result.body as Record<string, unknown>;
+  const accessToken = typeof body['access_token'] === 'string' ? body['access_token'] : null;
+  if (accessToken === null) {
+    return result;
+  }
+
+  const sub = subFromAccessToken(accessToken);
+  if (sub === null || managementApiKey.length === 0) {
+    // No management key or could not decode sub — return token as-is.
+    return result;
+  }
+
+  try {
+    let orgId = await getUserOrgId(sub, managementConfig);
+    if (orgId === null) {
+      // First login for this user — mint a new org id and persist it.
+      orgId = newOrgId();
+      await setUserOrgId(sub, orgId, managementConfig);
+      console.log(`[appid-relay] provisioned org_id=${orgId} for sub=${sub}`);
+    }
+    return { status: 200, body: { ...body, org_id: orgId } };
+  } catch (err) {
+    // Org provisioning is best-effort: a Management API outage must not block
+    // sign-in. Log the error and return the token without the extra field.
+    console.warn('[appid-relay] org provisioning failed (non-fatal):', (err as Error).message);
+    return result;
+  }
+}
+
 const tokenListener = createRequestListener({
   logPrefix: '[appid-relay]',
   route: TOKEN_ROUTE,
   origins,
   maxBodyBytes: MAX_BODY_BYTES,
   validate,
-  handle: (request) => relay(request, { region, tenantId, clientId, clientSecret }),
+  handle: handleTokenWithOrgProvisioning,
   unavailable: 'The sign-in service is unavailable.',
 });
 
