@@ -23,6 +23,7 @@ import {
   IOperatorCredentialDB,
   IRolePermissionDB,
   IOutboxEventDB,
+  resolveIdbDatabaseName,
 } from './dexie-database.service';
 import { Role } from '@core/domain/auth';
 
@@ -1137,5 +1138,30 @@ describe('DexieDatabase v9 — outbox', () => {
     );
     expect(await db.outbox.get('smuggled')).toBeUndefined();
     expect(await db.outbox.get('pending-edit')).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resolveIdbDatabaseName — multi-tenant IDB naming
+// ---------------------------------------------------------------------------
+
+describe('resolveIdbDatabaseName', () => {
+  afterEach(() => {
+    sessionStorage.removeItem('capy_pos_org_id');
+  });
+
+  it('returns "CapyPOSDB" when sessionStorage has no org_id', () => {
+    sessionStorage.removeItem('capy_pos_org_id');
+    expect(resolveIdbDatabaseName()).toBe('CapyPOSDB');
+  });
+
+  it('returns "CapyPOSDB-<orgId>" when capy_pos_org_id is set', () => {
+    sessionStorage.setItem('capy_pos_org_id', 'org-acme');
+    expect(resolveIdbDatabaseName()).toBe('CapyPOSDB-org-acme');
+  });
+
+  it('returns "CapyPOSDB" when capy_pos_org_id is an empty string', () => {
+    sessionStorage.setItem('capy_pos_org_id', '');
+    expect(resolveIdbDatabaseName()).toBe('CapyPOSDB');
   });
 });

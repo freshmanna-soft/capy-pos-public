@@ -1,5 +1,5 @@
 import Dexie, { Table } from 'dexie';
-import { Injectable } from '@angular/core';
+import { Injectable, InjectionToken } from '@angular/core';
 import { Role, Permission } from '@core/domain/auth';
 import type { OutboxStatus } from '@core/domain/events/domain-event';
 import { environment } from '../../../../environments/environment';
@@ -14,6 +14,35 @@ import { environment } from '../../../../environments/environment';
  * the migration, making the subsequent WI-3 column-NOT-NULL constraint safe.
  */
 export const DEFAULT_TENANT_ID = 'default-tenant';
+
+/**
+ * Injection token for the IndexedDB database name.
+ *
+ * Defaults to `'CapyPOSDB'` for single-tenant installs and development.
+ * For multi-tenant deployments, `app.config.ts` reads the `capy_pos_org_id`
+ * value written by the token-relay and provides `'CapyPOSDB-<orgId>'` instead,
+ * so each org's local data lives in its own isolated database.
+ */
+export const IDB_DATABASE_NAME = new InjectionToken<string>('IDB_DATABASE_NAME', {
+  providedIn: 'root',
+  factory: () => resolveIdbDatabaseName(),
+});
+
+/**
+ * Derive the database name without DI — called from the token factory and
+ * from `app.config.ts`'s `provide` value so they always agree.
+ */
+export function resolveIdbDatabaseName(): string {
+  try {
+    const orgId = sessionStorage.getItem('capy_pos_org_id');
+    if (orgId && orgId.length > 0) {
+      return `CapyPOSDB-${orgId}`;
+    }
+  } catch {
+    // sessionStorage unavailable (e.g. in tests) — use the default name.
+  }
+  return 'CapyPOSDB';
+}
 
 /** SKUs belonging to the historical local-only demo catalog. */
 const DEMO_PRODUCT_SKUS = [
@@ -501,7 +530,13 @@ export class DexieDatabase extends Dexie {
   recognitionSamples!: Table<IRecognitionSampleDB, string>;
 
   constructor() {
-    super('CapyPOSDB');
+    // The database name is resolved from sessionStorage so each org gets its
+    // own isolated IndexedDB database.  The InjectionToken factory calls the
+    // same `resolveIdbDatabaseName()` function, but DexieDatabase cannot inject
+    // tokens in its constructor (Dexie's own super() must be the first call and
+    // Angular's inject() context is not guaranteed at that point).  Using the
+    // function directly is equivalent and testable.
+    super(resolveIdbDatabaseName());
 
     // Define schema version 1
     this.version(1).stores({
