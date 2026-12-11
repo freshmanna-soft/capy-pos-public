@@ -262,6 +262,33 @@ export interface ApiDeps {
   readonly nowSeconds: () => number;
   readonly nowIso: () => string;
   readonly newId: () => string;
+  /**
+   * Optional per-org store factory for multi-tenant Cloudant deployments (#431).
+   *
+   * When provided, `handle()` swaps `deps.products` and `deps.transactions` with
+   * stores that point at the requesting org's own Cloudant databases before
+   * dispatching to any authenticated route handler.  This keeps every existing
+   * route function unchanged: they still receive a plain `ApiDeps` and call
+   * `deps.products` / `deps.transactions` normally.
+   *
+   * Absent in memory-store mode and in `api.test.mjs`, which both exercise routes
+   * against a shared `MemoryStore` without org isolation.
+   */
+  readonly storeFactory?: (tenantId: string) => {
+    readonly products: DocumentStore<ProductDocument>;
+    readonly transactions: DocumentStore<TransactionDocument>;
+  };
+}
+
+/**
+ * Swap `products` and `transactions` in `deps` for per-org Cloudant stores when
+ * a `storeFactory` is configured.  Falls back to the global stores transparently
+ * so single-tenant and test deployments need no changes.
+ */
+function withTenantStores(tenantId: string, deps: ApiDeps): ApiDeps {
+  if (!deps.storeFactory) return deps;
+  const { products, transactions } = deps.storeFactory(tenantId);
+  return { ...deps, products, transactions };
 }
 
 /**
@@ -363,37 +390,39 @@ export async function handle(request: ApiRequest, deps: ApiDeps): Promise<ApiRes
     return { status: outcome.status, body: { error: outcome.error } };
   }
 
+  // Resolve per-org stores once, after tenantId is known from the verified JWT.
+  const orgDeps = withTenantStores(outcome.claims.tenantId, deps);
   switch (route.kind) {
     case 'listProducts':
-      return listProducts(request.query, deps);
+      return listProducts(request.query, orgDeps);
     case 'createProduct':
-      return createProduct(request.body, deps);
+      return createProduct(request.body, orgDeps);
     case 'replaceProduct':
-      return replaceProduct(route.id, request.body, deps);
+      return replaceProduct(route.id, request.body, orgDeps);
     case 'patchProduct':
-      return patchProduct(route.id, request.body, deps);
+      return patchProduct(route.id, request.body, orgDeps);
     case 'deleteProduct':
-      return deleteProduct(route.id, deps);
+      return deleteProduct(route.id, orgDeps);
     case 'sellProduct':
       return sellProduct(
         route.id,
         request.body,
         outcome.claims.operatorId,
         outcome.claims.tenantId,
-        deps
+        orgDeps
       );
     case 'listTransactions':
-      return { status: 200, body: await listTransactions(deps) };
+      return { status: 200, body: await listTransactions(orgDeps) };
     case 'createPointOrder':
-      return createPointOrder(request.body, deps);
+      return createPointOrder(request.body, orgDeps);
     case 'getPointOrder':
-      return getPointOrder(route.orderId, deps);
+      return getPointOrder(route.orderId, orgDeps);
     case 'cancelPointOrder':
-      return cancelPointOrder(route.orderId, deps);
+      return cancelPointOrder(route.orderId, orgDeps);
     case 'createKioskDeviceToken':
-      return createKioskDeviceToken(request.body, outcome.claims.tenantId, deps);
+      return createKioskDeviceToken(request.body, outcome.claims.tenantId, orgDeps);
     case 'uploadProductImage':
-      return uploadProductImage(route.id, request, deps);
+      return uploadProductImage(route.id, request, orgDeps);
   }
 }
 
