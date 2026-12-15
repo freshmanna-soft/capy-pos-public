@@ -65,3 +65,7 @@ export class OrgSlugService {
     }
   }
 }
+
+export function initializeOrgSlug(): Promise<void> {
+  return inject(OrgSlugService).resolve();
+}

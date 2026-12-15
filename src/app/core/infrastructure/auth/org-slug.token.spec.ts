@@ -1,5 +1,14 @@
+import { TestBed } from '@angular/core/testing';
 import { describe, it, expect } from 'vitest';
-import { resolveOrgSlug } from './org-slug.token';
+import { ORG_SLUG, resolveOrgSlug } from './org-slug.token';
+
+describe('ORG_SLUG', () => {
+  it('resolves the browser location when injected', () => {
+    TestBed.configureTestingModule({});
+
+    expect(TestBed.inject(ORG_SLUG)).toBe(resolveOrgSlug(globalThis.location?.href ?? ''));
+  });
+});
 
 describe('resolveOrgSlug', () => {
   it('returns null for a bare domain with no subdomain', () => {
